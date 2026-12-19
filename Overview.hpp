@@ -134,6 +134,8 @@ class COverview {
     int                                                    m_menuHover = -1;
 
     std::unordered_map<std::string, SP<Render::ITexture>>  m_textCache;
+    SP<Render::ITexture>                                   m_closeIconTex;
+    int                                                    m_closeIconPx = 0;
 
     // True while this open/close cycle is open; deferred callbacks hold a weak
     // ref so they never act on a closed overview or a destroyed layout.
@@ -187,6 +189,7 @@ class COverview {
     void                                                       stopInput();
     void                                                       step();
     void                                                       finishClosing();
+    void                                                       cleanupOverlay();
 
     void                                                   openMenu(const SP<SScrollingWindowData>& data, const Vector2D& pos);
     void                                                   setMenuItems(std::vector<SMenuItem>&& items);

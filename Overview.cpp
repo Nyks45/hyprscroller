@@ -494,6 +494,15 @@ void COverview::placeWindow(const PHLWINDOW& window, const CBox& box) {
     g_pDecorationPositioner->onWindowUpdate(window);
 }
 
+void COverview::cleanupOverlay() {
+    m_progress.reset();
+    m_overlay = false;
+    m_textCache.clear();
+    m_closeIconTex.reset();
+    m_closeIconPx = 0;
+    m_renderListener.reset();
+}
+
 void COverview::finishClosing() {
     m_closing = false;
     for (const auto& E : m_closeEntries) {
@@ -514,6 +523,8 @@ void COverview::finishClosing() {
     const auto PARENT = m_layout->m_parent.lock();
     if (const auto WS = PARENT && PARENT->space() ? PARENT->space()->workspace() : nullptr)
         WS->updateWindows();
+    if (!m_active && overlayAlpha() <= 0.F)
+        cleanupOverlay();
     damage();
 }
 
@@ -1176,6 +1187,10 @@ void COverview::open() {
     if (!m_renderListener) {
         m_renderListener = Event::bus()->m_events.render.stage.listen([this](const Event::SRenderStageEvent& ev) {
             const auto stage = ev.stage;
+            if (!m_active && !m_closing && overlayAlpha() <= 0.F) {
+                cleanupOverlay();
+                return;
+            }
             if (!m_overlay || !ev.context || ev.context->get().m_renderingSnapshot)
                 return;
             if (stage != RENDER_PRE_WINDOWS && stage != RENDER_POST_WINDOWS)
@@ -1295,7 +1310,12 @@ void COverview::close(SP<SScrollingWindowData> pick) {
     m_dragging.reset();
     m_menuOpen = false;
     m_menuItems.clear();
-    m_switchMode = false;
+    m_switchMode    = false;
+    m_switchPending = false;
+    if (m_altTimer)
+        m_altTimer->updateTimeout(std::nullopt);
+    if (m_showTimer)
+        m_showTimer->updateTimeout(std::nullopt);
     m_fadeStart  = std::chrono::steady_clock::now();
     g_pHyprRenderer->setCursorFromName("left_ptr", true);
 
@@ -1349,12 +1369,14 @@ void COverview::close(SP<SScrollingWindowData> pick) {
     if (!m_layout->m_scrollingData->columns.empty())
         m_layout->m_scrollingData->recalculate(true);
 
-    if (!g_config.overview_animate->value() || m_closeEntries.empty()) {
+    const auto MON    = monitor();
+    const auto PARENT = m_layout->m_parent.lock();
+    const auto WS     = PARENT && PARENT->space() ? PARENT->space()->workspace() : nullptr;
+    const bool OFF_WS = !MON || !WS || (MON->m_activeWorkspace != WS && MON->m_activeSpecialWorkspace != WS);
+
+    if (!g_config.overview_animate->value() || m_closeEntries.empty() || OFF_WS) {
         finishClosing();
-        m_progress.reset();
-        m_overlay = false;
-        m_textCache.clear();
-        m_renderListener.reset();
+        cleanupOverlay();
         damage();
         return;
     }
@@ -1883,7 +1905,7 @@ void COverview::draw(Render::CRenderContext& ctx, eRenderStage stage) {
             for (const auto& r : m_marked) {
                 if (const auto W = r.lock()) {
                     fadeShadowOut(W);
-                    if (const auto& A = W->presentation().alpha(Desktop::View::WINDOW_ALPHA_FULLSCREEN))
+                    if (const auto& A = W->presentation().alpha(Desktop::View::WINDOW_ALPHA_FULLSCREEN); A && (A->value() != 1.F || A->goal() != 1.F))
                         A->setValueAndWarp(1.F);
                 }
             }
@@ -1910,10 +1932,7 @@ void COverview::draw(Render::CRenderContext& ctx, eRenderStage stage) {
         if (m_closing && !CLOSING_ANIM)
             finishClosing();
         if (!m_active && !m_closing) {
-            m_progress.reset();
-            m_overlay = false;
-            m_textCache.clear();
-            m_renderListener.reset();
+            cleanupOverlay();
         } else if (m_closing) {
             damage();
         }
@@ -1963,13 +1982,16 @@ void COverview::draw(Render::CRenderContext& ctx, eRenderStage stage) {
                 const CBox B  = BTN.copy().translate(-MON->m_position).scale(SCALE).round();
                 const auto BG = m_closeHover ? CHyprColor{0.86F, 0.24F, 0.24F, 0.95F * PILL_ALPHA} : CHyprColor{0.08F, 0.08F, 0.10F, 0.72F * PILL_ALPHA};
                 g_pHyprOpenGL->renderRect(ctx, B, BG, {.round = (int)(B.w / 2)});
-                const std::string KEY = "\x01close" + std::to_string((int)std::round(15 * SCALE));
-                auto              tex = m_textCache[KEY];
-                if (!tex)
-                    tex = m_textCache[KEY] = g_pHyprRenderer->renderText("×", CHyprColor{1, 1, 1, 1}, (int)std::round(15 * SCALE), false, "", 0, 400);
-                if (tex)
-                    g_pHyprOpenGL->renderTexture(ctx, tex, CBox{B.x + (B.w - tex->m_size.x) / 2.0, B.y + (B.h - tex->m_size.y) / 2.0, tex->m_size.x, tex->m_size.y}.round(),
-                                                 {.a = PILL_ALPHA});
+                const int PX = (int)std::round(15 * SCALE);
+                if (!m_closeIconTex || m_closeIconPx != PX) {
+                    m_closeIconTex = g_pHyprRenderer->renderText("×", CHyprColor{1, 1, 1, 1}, PX, false, "", 0, 400);
+                    m_closeIconPx  = PX;
+                }
+                if (m_closeIconTex)
+                    g_pHyprOpenGL->renderTexture(
+                        ctx, m_closeIconTex,
+                        CBox{B.x + (B.w - m_closeIconTex->m_size.x) / 2.0, B.y + (B.h - m_closeIconTex->m_size.y) / 2.0, m_closeIconTex->m_size.x, m_closeIconTex->m_size.y}.round(),
+                        {.a = PILL_ALPHA});
             }
         }
 

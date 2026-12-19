@@ -102,6 +102,7 @@ struct SScrollingLayoutData {
     double                       pinnedWidthRight();
     // Rendered width of a column in px (collapsed / fullscreen-on-one / peek / fill aware).
     double                       colWidth(const SP<SColumnData>& c, double usableW);
+    double                       colWidth(const SP<SColumnData>& c, double usableW, double peek, double fill, size_t shown) const;
     // peek_width clamped to a sane range for this usable width.
     double                       peekWidth(double usableW);
     // stretch_to_fill factor for scrollable columns (1 when not stretching).
@@ -115,7 +116,7 @@ struct SScrollingLayoutData {
     // Lay out one column's windows at x with the given width, applying its vertical offset.
     void                         placeColumn(const SP<SColumnData>& c, double x, double width, const Vector2D& origin, double usableH, bool forceInstant);
     // column_scroll: scroll a column vertically so `w` is in view.
-    void                         fitRow(const SP<SColumnData>& c, const SP<SScrollingWindowData>& w);
+    bool                         fitRow(const SP<SColumnData>& c, const SP<SScrollingWindowData>& w);
     // Columns with a window that isn't minimized.
     size_t                       shownColumns() const;
     SP<SColumnData>              next(SP<SColumnData> c);
@@ -123,10 +124,10 @@ struct SScrollingLayoutData {
     SP<SColumnData>              atCenter();
 
     bool                         visible(SP<SColumnData> c);
-    void                         centerCol(SP<SColumnData> c);
-    void                         fitCol(SP<SColumnData> c);
-    void                         fitCol2(SP<SColumnData> c);
-    void                         centerOrFitCol(SP<SColumnData> c);
+    bool                         centerCol(SP<SColumnData> c);
+    bool                         fitCol(SP<SColumnData> c);
+    bool                         fitCol2(SP<SColumnData> c);
+    bool                         centerOrFitCol(SP<SColumnData> c);
 
         void                         recalculate(bool forceInstant = false);
 

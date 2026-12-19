@@ -440,16 +440,20 @@ double SScrollingLayoutData::fillScale(double usableW) {
     return (SCROLL_W - fixed) / flex;
 }
 
-double SScrollingLayoutData::colWidth(const SP<SColumnData>& c, double usableW) {
+double SScrollingLayoutData::colWidth(const SP<SColumnData>& c, double usableW, double peek, double fill, size_t shown) const {
     if (c->minimized())
         return 0;
     if (c->collapsed)
         return g_config.collapsed_width->value();
     if (c->pinned != PIN_NONE)
         return usableW * c->columnWidth;
-    if (g_config.fullscreen_on_one_column->value() && shownColumns() == 1)
+    if (g_config.fullscreen_on_one_column->value() && shown == 1)
         return usableW;
-    return flexWidth(c, usableW, peekWidth(usableW)) * fillScale(usableW);
+    return flexWidth(c, usableW, peek) * fill;
+}
+
+double SScrollingLayoutData::colWidth(const SP<SColumnData>& c, double usableW) {
+    return colWidth(c, usableW, peekWidth(usableW), fillScale(usableW), shownColumns());
 }
 
 double SScrollingLayoutData::rowHeights(const SP<SColumnData>& c, double usableH, std::vector<double>& out) {
@@ -515,9 +519,9 @@ void SScrollingLayoutData::placeColumn(const SP<SColumnData>& c, double x, doubl
 
 // Vertical counterpart of fitCol() for column_scroll: scroll the column so `w`
 // is fully visible, plus a peek strip of the windows above/below it.
-void SScrollingLayoutData::fitRow(const SP<SColumnData>& c, const SP<SScrollingWindowData>& w) {
+bool SScrollingLayoutData::fitRow(const SP<SColumnData>& c, const SP<SScrollingWindowData>& w) {
     if (!g_config.column_scroll->value() || !c || !w)
-        return;
+        return false;
 
     const double        USABLE_H = layout->usableArea().h;
     std::vector<double> heights;
@@ -525,7 +529,7 @@ void SScrollingLayoutData::fitRow(const SP<SColumnData>& c, const SP<SScrollingW
 
     const auto IT = std::ranges::find(c->windowDatas, w);
     if (IT == c->windowDatas.end())
-        return;
+        return false;
     const size_t I = IT - c->windowDatas.begin();
 
     double top = 0;
@@ -547,7 +551,11 @@ void SScrollingLayoutData::fitRow(const SP<SColumnData>& c, const SP<SScrollingW
     else
         offset = (LO + HI) / 2.0;
 
-    c->topOffset = std::clamp(offset, 0.0, std::max(0.0, TOTAL - USABLE_H));
+    const double NEW_OFFSET = std::clamp(offset, 0.0, std::max(0.0, TOTAL - USABLE_H));
+    if (std::abs(NEW_OFFSET - c->topOffset) < 0.5)
+        return false;
+    c->topOffset = NEW_OFFSET;
+    return true;
 }
 
 double SScrollingLayoutData::scrollWidth() {
@@ -559,6 +567,9 @@ std::optional<double> SScrollingLayoutData::scrollLeft(const SP<SColumnData>& c)
         return std::nullopt;
 
     const double USABLE_W    = layout->usableArea().w;
+    const double PEEK        = peekWidth(USABLE_W);
+    const double FILL        = fillScale(USABLE_W);
+    const size_t SHOWN       = shownColumns();
     double       currentLeft = 0;
 
     for (const auto& COL : columns) {
@@ -566,7 +577,7 @@ std::optional<double> SScrollingLayoutData::scrollLeft(const SP<SColumnData>& c)
             continue;
         if (COL == c)
             return currentLeft;
-        currentLeft += colWidth(COL, USABLE_W);
+        currentLeft += colWidth(COL, USABLE_W, PEEK, FILL, SHOWN);
     }
 
     return std::nullopt;
@@ -575,22 +586,23 @@ std::optional<double> SScrollingLayoutData::scrollLeft(const SP<SColumnData>& c)
 // Pinned columns live outside the scrollable viewport, so centring/fitting
 // works in scroll space: column positions skip pinned columns, and the
 // viewport is the usable width minus pinned widths (matches recalculate()).
-void SScrollingLayoutData::centerCol(SP<SColumnData> c) {
+bool SScrollingLayoutData::centerCol(SP<SColumnData> c) {
     const auto LEFT = scrollLeft(c);
     if (!LEFT)
-        return;
+        return false;
 
     const double ITEM_WIDTH = colWidth(c, layout->usableArea().w);
     const double target     = *LEFT - (scrollWidth() - ITEM_WIDTH) / 2.0;
     if (std::abs(target - leftOffset) < 0.5)
-        return;
+        return false;
     leftOffset = target;
+    return true;
 }
 
-void SScrollingLayoutData::fitCol(SP<SColumnData> c) {
+bool SScrollingLayoutData::fitCol(SP<SColumnData> c) {
     const auto LEFT = scrollLeft(c);
     if (!LEFT)
-        return;
+        return false;
 
     const double USABLE_W   = layout->usableArea().w;
     const double SCROLL_W   = scrollWidth();
@@ -619,14 +631,15 @@ void SScrollingLayoutData::fitCol(SP<SColumnData> c) {
     if (MAX_W >= SCROLL_W)
         clamped = std::clamp(clamped, 0.0, MAX_W - SCROLL_W);
     if (std::abs(clamped - leftOffset) < 0.5)
-        return;
+        return false;
     leftOffset = clamped;
+    return true;
 }
 
-void SScrollingLayoutData::fitCol2(SP<SColumnData> c) {
+bool SScrollingLayoutData::fitCol2(SP<SColumnData> c) {
     const auto LEFT = scrollLeft(c);
     if (!LEFT)
-        return;
+        return false;
 
     const double SCROLL_W    = scrollWidth();
     const double ITEM_WIDTH  = colWidth(c, layout->usableArea().w);
@@ -640,38 +653,38 @@ void SScrollingLayoutData::fitCol2(SP<SColumnData> c) {
         target = std::clamp(idealOffset, 0.0, maxExtent - SCROLL_W);
 
     if (std::abs(target - leftOffset) < 0.5)
-        return;
+        return false;
     leftOffset = target;
+    return true;
 }
 
-void SScrollingLayoutData::centerOrFitCol(SP<SColumnData> c) {
+bool SScrollingLayoutData::centerOrFitCol(SP<SColumnData> c) {
     if (!c)
-        return;
+        return false;
 
-    const int method = layout->effectiveFitMethod();
-    if (method == 1)
-        fitCol(c);
-    else if (method == 2)
-        fitCol2(c);
-    else
-        centerCol(c);
+    const int  method   = layout->effectiveFitMethod();
+    const bool COL_MOVE = method == 1 ? fitCol(c) : method == 2 ? fitCol2(c) : centerCol(c);
 
     // column_scroll: also bring the column's focused (or last focused) window
     // into view vertically.
-    const auto FOCUSED = layout->focusedWindowData();
-    fitRow(c, FOCUSED && FOCUSED->column.lock() == c ? FOCUSED : c->lastFocusedWindow.lock());
+    const auto FOCUSED  = layout->focusedWindowData();
+    const bool ROW_MOVE = fitRow(c, FOCUSED && FOCUSED->column.lock() == c ? FOCUSED : c->lastFocusedWindow.lock());
+    return COL_MOVE || ROW_MOVE;
 }
 
 SP<SColumnData> SScrollingLayoutData::atCenter() {
     double       currentLeft = 0;
     const double USABLE_W    = layout->usableArea().w;
+    const double PEEK        = peekWidth(USABLE_W);
+    const double FILL        = fillScale(USABLE_W);
+    const size_t SHOWN       = shownColumns();
     const double threshold   = leftOffset + scrollWidth() / 2.0 - 2;
 
     for (const auto& COL : columns) {
         if (COL->pinned != PIN_NONE)
             continue;
 
-        currentLeft += colWidth(COL, USABLE_W);
+        currentLeft += colWidth(COL, USABLE_W, PEEK, FILL, SHOWN);
 
         if (currentLeft >= threshold)
             return COL;
@@ -756,11 +769,13 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
         }
     }
 
-    // Single pass: pinned widths + scrollable total. colWidth() applies
-    // fullscreen_on_one_column, peek_width and stretch_to_fill.
+    // Single pass: precompute peek, fill scale and shown count once.
+    const double PEEK  = peekWidth(USABLE.w);
+    const double FILL  = fillScale(USABLE.w);
+    const size_t SHOWN = shownColumns();
     double PINNED_L = 0, PINNED_R = 0, scrollableMaxWidth = 0;
     for (const auto& COL : columns) {
-        const double W = colWidth(COL, USABLE.w);
+        const double W = colWidth(COL, USABLE.w, PEEK, FILL, SHOWN);
         if (COL->pinned == PIN_LEFT)       PINNED_L += W;
         else if (COL->pinned == PIN_RIGHT) PINNED_R += W;
         else                               scrollableMaxWidth += W;
@@ -775,7 +790,7 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
         if (COL->pinned != PIN_LEFT)
             continue;
 
-        const double ITEM_WIDTH = colWidth(COL, USABLE.w);
+        const double ITEM_WIDTH = colWidth(COL, USABLE.w, PEEK, FILL, SHOWN);
         placeColumn(COL, pinnedLeftX, ITEM_WIDTH, WORKAREA.pos(), USABLE.h, forceInstant);
         pinnedLeftX += ITEM_WIDTH;
     }
@@ -787,7 +802,7 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
         if (COL->pinned != PIN_RIGHT)
             continue;
 
-        const double ITEM_WIDTH = colWidth(COL, USABLE.w);
+        const double ITEM_WIDTH = colWidth(COL, USABLE.w, PEEK, FILL, SHOWN);
         pinnedRightX -= ITEM_WIDTH;
         placeColumn(COL, pinnedRightX, ITEM_WIDTH, WORKAREA.pos(), USABLE.h, forceInstant);
     }
@@ -799,7 +814,7 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
         if (COL->pinned != PIN_NONE)
             continue;
 
-        const double ITEM_WIDTH = colWidth(COL, USABLE.w);
+        const double ITEM_WIDTH = colWidth(COL, USABLE.w, PEEK, FILL, SHOWN);
         placeColumn(COL, currentLeft, ITEM_WIDTH, WORKAREA.pos() + Vector2D{PINNED_L - cameraLeft, 0.0}, USABLE.h, forceInstant);
         currentLeft += ITEM_WIDTH;
     }
@@ -808,11 +823,14 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
 double SScrollingLayoutData::maxWidth() {
     double       currentLeft = 0;
     const double USABLE_W    = layout->usableArea().w;
+    const double PEEK        = peekWidth(USABLE_W);
+    const double FILL        = fillScale(USABLE_W);
+    const size_t SHOWN       = shownColumns();
 
     for (const auto& COL : columns) {
         if (COL->pinned != PIN_NONE)
             continue;
-        currentLeft += colWidth(COL, USABLE_W);
+        currentLeft += colWidth(COL, USABLE_W, PEEK, FILL, SHOWN);
     }
 
     return currentLeft;
@@ -909,7 +927,7 @@ void CScrollingLayout::newTarget(SP<Layout::ITarget> target) {
 
     if (!m_focusCallback) {
         m_focusCallback = Event::bus()->m_events.window.active.listen([this](PHLWINDOW pWindow, Desktop::eFocusReason reason) {
-            if (!pWindow)
+            if (!pWindow || m_scrollingData->columns.empty())
                 return;
 
             auto parent = m_parent.lock();
@@ -920,83 +938,80 @@ void CScrollingLayout::newTarget(SP<Layout::ITarget> target) {
             if (!ws || pWindow->m_workspace != ws)
                 return;
 
-            for (auto& wt : parent->space()->targets()) {
-                auto t = wt.lock();
-                if (!t || t->window() != pWindow)
-                    continue;
+            const auto T     = pWindow->layoutTarget();
+            auto       WDATA = T ? dataFor(T) : nullptr;
+            if (!WDATA)
+                return;
 
-                auto WDATA = dataFor(t);
-                if (!WDATA)
-                    break;
+            if (auto col = WDATA->column.lock())
+                col->lastFocusedWindow = WDATA;
+            // Back/forward history: windows chosen, not every window the pointer crosses
+            if (!(reason & Desktop::FOCUS_REASON_FFM))
+                pushFocusHistory(T);
 
-                if (auto col = WDATA->column.lock())
-                    col->lastFocusedWindow = WDATA;
-                // Back/forward history: windows chosen, not every window the pointer crosses
-                if (!(reason & Desktop::FOCUS_REASON_FFM))
-                    pushFocusHistory(t);
+            // The overview positions windows itself (and focuses the
+            // dragged one); don't sync zen or scroll underneath it. Also
+            // skipped for focus changes that must not move the view.
+            if (m_overview->active() || m_suppressFollow)
+                return;
 
-                // The overview positions windows itself (and focuses the
-                // dragged one); don't sync zen or scroll underneath it. Also
-                // skipped for focus changes that must not move the view.
-                if (m_overview->active() || m_suppressFollow)
+            // Applies to every focus reason, including clicks and
+            // external dispatchers, and regardless of follow_focus.
+            syncZenColumn(WDATA->column.lock());
+
+            if (!g_config.follow_focus->value())
+                return;
+
+            if (reason == Desktop::FOCUS_REASON_FFM) {
+                // Hover only scrolls with follow_focus = 2 (immediately) or
+                // follow_hover (after hover_delay_ms); skip the shell hit
+                // test otherwise.
+                const bool IMMEDIATE = g_config.follow_focus->value() == 2;
+                if (!IMMEDIATE && !g_config.follow_hover->value())
                     return;
 
-                // Applies to every focus reason, including clicks and
-                // external dispatchers, and regardless of follow_focus.
-                syncZenColumn(WDATA->column.lock());
-
-                if (!g_config.follow_focus->value())
+                if (const auto PMONITOR = hyprscrolling_compat::monitorFromCursor();
+                    PMONITOR && pointerBlocked(PMONITOR, g_pInputManager->getMouseCoordsInternal()))
                     return;
 
-                if (reason == Desktop::FOCUS_REASON_FFM) {
-                    // Hover only scrolls with follow_focus = 2 (immediately) or
-                    // follow_hover (after hover_delay_ms); skip the shell hit
-                    // test otherwise.
-                    const bool IMMEDIATE = g_config.follow_focus->value() == 2;
-                    if (!IMMEDIATE && !g_config.follow_hover->value())
-                        return;
-
-                    if (const auto PMONITOR = hyprscrolling_compat::monitorFromCursor();
-                        PMONITOR && pointerBlocked(PMONITOR, g_pInputManager->getMouseCoordsInternal()))
-                        return;
-
-                    if (!IMMEDIATE) {
-                        m_hoverTarget = t;
-                        if (m_hoverEventTimer)
-                            m_hoverEventTimer->updateTimeout(std::chrono::milliseconds(std::max<int64_t>(0, g_config.hover_delay_ms->value())));
-                        return;
+                if (!IMMEDIATE) {
+                    m_hoverTarget = T;
+                    if (!m_hoverEventTimer) {
+                        m_hoverEventTimer = makeShared<CEventLoopTimer>(std::nullopt, [this](SP<CEventLoopTimer>, void*) { onHoverTimer(); }, nullptr);
+                        g_pEventLoopManager->addTimer(m_hoverEventTimer);
                     }
-                }
-                if (reason == Desktop::FOCUS_REASON_CLICK)
+                    m_hoverEventTimer->updateTimeout(std::chrono::milliseconds(std::max<int64_t>(0, g_config.hover_delay_ms->value())));
                     return;
-
-                float minVisible = g_config.follow_min_visible->value();
-                if (minVisible > 0.F) {
-                    auto PMONITOR = ws->m_monitor.lock();
-                    if (PMONITOR) {
-                        const auto MON_BOX = PMONITOR->logicalBox();
-                        const auto WIN_BOX = WDATA->layoutBox;
-                        double visibleW = std::max(0.0,
-                            std::min(MON_BOX.x + MON_BOX.w, WIN_BOX.x + WIN_BOX.w) -
-                            std::max(MON_BOX.x, WIN_BOX.x)
-                        );
-                        double visibleH = std::max(0.0,
-                            std::min(MON_BOX.y + MON_BOX.h, WIN_BOX.y + WIN_BOX.h) -
-                            std::max(MON_BOX.y, WIN_BOX.y)
-                        );
-                        if (visibleW >= MON_BOX.w * minVisible && visibleH >= MON_BOX.h * minVisible)
-                            return;
-                    }
                 }
-
-                if (m_debounceTimer.getMillis() < g_config.follow_debounce_ms->value())
-                    return;
-
-                m_scrollingData->centerOrFitCol(WDATA->column.lock());
-                m_scrollingData->recalculate();
-                m_debounceTimer.reset();
-                break;
             }
+            if (reason == Desktop::FOCUS_REASON_CLICK)
+                return;
+
+            float minVisible = g_config.follow_min_visible->value();
+            if (minVisible > 0.F) {
+                auto PMONITOR = ws->m_monitor.lock();
+                if (PMONITOR) {
+                    const auto MON_BOX = PMONITOR->logicalBox();
+                    const auto WIN_BOX = WDATA->layoutBox;
+                    double visibleW = std::max(0.0,
+                        std::min(MON_BOX.x + MON_BOX.w, WIN_BOX.x + WIN_BOX.w) -
+                        std::max(MON_BOX.x, WIN_BOX.x)
+                    );
+                    double visibleH = std::max(0.0,
+                        std::min(MON_BOX.y + MON_BOX.h, WIN_BOX.y + WIN_BOX.h) -
+                        std::max(MON_BOX.y, WIN_BOX.y)
+                    );
+                    if (visibleW >= MON_BOX.w * minVisible && visibleH >= MON_BOX.h * minVisible)
+                        return;
+                }
+            }
+
+            if (m_debounceTimer.getMillis() < g_config.follow_debounce_ms->value())
+                return;
+
+            if (m_scrollingData->centerOrFitCol(WDATA->column.lock()))
+                m_scrollingData->recalculate();
+            m_debounceTimer.reset();
         });
     }
 
@@ -1006,7 +1021,7 @@ void CScrollingLayout::newTarget(SP<Layout::ITarget> target) {
                 return;
 
             // The overview owns clicks while open; don't also run click-to-center.
-            if (m_overview->active())
+            if (m_overview->active() || m_scrollingData->columns.empty())
                 return;
 
             auto parent = m_parent.lock();
@@ -1058,8 +1073,8 @@ void CScrollingLayout::newTarget(SP<Layout::ITarget> target) {
                     if (!COL)
                         continue;
 
-                    m_scrollingData->centerOrFitCol(COL);
-                    m_scrollingData->recalculate();
+                    if (m_scrollingData->centerOrFitCol(COL))
+                        m_scrollingData->recalculate();
                     break;
                 }
             }
@@ -1450,14 +1465,13 @@ void CScrollingLayout::focusTargetUpdate(SP<Layout::ITarget> target) {
         if (auto col = WDATA->column.lock()) {
             col->lastFocusedWindow = WDATA;
             syncZenColumn(col);
-            if (g_config.column_scroll->value()) {
-                m_scrollingData->fitRow(col, WDATA);
+            bool moved = false;
+            if (g_config.column_scroll->value())
+                moved |= m_scrollingData->fitRow(col, WDATA);
+            if (g_config.center_active_column->value() && !m_suppressFollow)
+                moved |= m_scrollingData->centerOrFitCol(col);
+            if (moved)
                 m_scrollingData->recalculate();
-            }
-            if (g_config.center_active_column->value() && !m_suppressFollow) {
-                m_scrollingData->centerOrFitCol(col);
-                m_scrollingData->recalculate();
-            }
         }
     }
 
@@ -2519,14 +2533,7 @@ void CScrollingLayout::updateHoverTimer() {
             g_pEventLoopManager->removeTimer(m_hoverEventTimer);
         m_hoverEventTimer.reset();
         m_hoverTarget.reset();
-        return;
     }
-
-    if (m_hoverEventTimer)
-        return;
-
-    m_hoverEventTimer = makeShared<CEventLoopTimer>(std::nullopt, [this](SP<CEventLoopTimer>, void*) { onHoverTimer(); }, nullptr);
-    g_pEventLoopManager->addTimer(m_hoverEventTimer);
 }
 
 void CScrollingLayout::onHoverTimer() {
@@ -2553,8 +2560,8 @@ void CScrollingLayout::onHoverTimer() {
     if (!COL)
         return;
 
-    m_scrollingData->centerOrFitCol(COL);
-    m_scrollingData->recalculate();
+    if (m_scrollingData->centerOrFitCol(COL))
+        m_scrollingData->recalculate();
 }
 
 void CScrollingLayout::parseConfig() {
