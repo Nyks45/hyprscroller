@@ -2075,6 +2075,13 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
 
         HyprlandAPI::addNotification(PHANDLE, std::string{"[hyprscrolling] New windows: "} + (stackNewWindows() ? "stack in column" : "new column"),
                                      CHyprColor{0.4, 0.6, 1.0, 1.0}, 1500);
+    } else if (ARGS[0] == "reveal") {
+        // The focused window brought into view as a click on it would (a tap: hyprflow)
+        if (m_overview->active())
+            return {};
+        const auto WDATA = focusedWindowData();
+        if (WDATA && m_scrollingData->centerOrFitCol(WDATA->column.lock()))
+            m_scrollingData->recalculate();
     } else if (ARGS[0] == "togglefit") {
         m_fitMethodOverride = (effectiveFitMethod() + 1) % 3;
 
