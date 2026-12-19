@@ -782,7 +782,10 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
     }
     const double SCROLL_W = USABLE.w - PINNED_L - PINNED_R;
 
-    const double cameraLeft = scrollableMaxWidth < SCROLL_W ? std::round((scrollableMaxWidth - SCROLL_W) / 2.0) : leftOffset;
+    // Up to the viewport's width the columns sit centred, whatever the scroll was: a lone
+    // window (as wide as the viewport with fullscreen_on_one_column) left behind when its
+    // neighbours closed used to stay where the camera last was, partly off screen
+    const double cameraLeft = scrollableMaxWidth <= SCROLL_W + 0.5 ? std::round((scrollableMaxWidth - SCROLL_W) / 2.0) : leftOffset;
 
     // Render pinned-left columns first
     double pinnedLeftX = 0;
