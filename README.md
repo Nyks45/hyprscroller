@@ -185,7 +185,7 @@ Send commands with the layout message dispatcher: `hl.dsp.layout("<message>")` i
 
 | Message | Params | Description |
 |---|---|---|
-| `swapcol l/r` | `l` or `r` | Swap current column with its left/right neighbor. Wraps around |
+| `swapcol l/r` | `l` or `r` | Swap current column with its left/right neighbor. Wraps unless followed by `nowrap` |
 | `colresize` | `0.5`, `+0.2`, `-0.2`, `+conf`, `-conf`, `all 0.5` | Resize current column width (or all columns). `+conf`/`-conf` cycles through `column_widths` |
 | `rowresize` | `0.5`, `+0.1`, `-0.1`, `+conf`, `-conf` | Resize current window height within its column. `+conf`/`-conf` cycles through `window_heights` |
 | `movecoltoworkspace` | `1`, `+1`, `-1`, `special`, etc. | Move entire current column to a workspace |

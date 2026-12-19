@@ -2059,6 +2059,10 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
         else
             return {};
 
+        // A finger can push to an end, never through it to the opposite side.
+        if (ARGS[2] == "nowrap" && ((direction == "l" && current_idx == 0) || (direction == "r" && current_idx + 1 == (int64_t)col_count)))
+            return {};
+
         std::swap(m_scrollingData->columns[current_idx], m_scrollingData->columns[target_idx]);
         m_scrollingData->centerOrFitCol(CURRENT_COL);
         m_scrollingData->recalculate();
