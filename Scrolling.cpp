@@ -1604,6 +1604,8 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
                 c->columnWidth = abs;
             }
 
+            // Resizing preceding columns also moves the focused column.
+            m_scrollingData->centerOrFitCol(WDATA->column.lock());
             m_scrollingData->recalculate();
             return {};
         }
