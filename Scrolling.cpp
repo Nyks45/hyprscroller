@@ -267,27 +267,39 @@ void SColumnData::remove(SP<Layout::ITarget> t) {
     }
 }
 
+// Past the shown neighbour: swapping with a minimized one would look like nothing happened.
 void SColumnData::up(SP<SScrollingWindowData> w) {
-    for (size_t i = 1; i < windowDatas.size(); ++i) {
-        if (windowDatas[i] != w)
-            continue;
+    if (const auto OTHER = prev(w))
+        std::iter_swap(std::ranges::find(windowDatas, w), std::ranges::find(windowDatas, OTHER));
+}
 
-        std::swap(windowDatas[i], windowDatas[i - 1]);
-        break;
+void SColumnData::setShare(SP<SScrollingWindowData> w, float share) {
+    std::vector<SP<SScrollingWindowData>> others;
+    float                                 sum = 0;
+    for (const auto& wd : windowDatas) {
+        if (wd == w || wd->minimized())
+            continue;
+        others.push_back(wd);
+        sum += wd->windowSize;
     }
+    if (others.empty())
+        return;
+    const float N    = (float)others.size();
+    share            = std::clamp(share, MIN_ROW_HEIGHT, std::max(MIN_ROW_HEIGHT, 1.F - N * MIN_ROW_HEIGHT));
+    const float REST = 1.F - share;
+    // What each has above the minimum shrinks or grows alike
+    const float SPARE = REST - N * MIN_ROW_HEIGHT;
+    float       above = 0;
+    for (const auto& wd : others)
+        above += std::max(0.F, wd->windowSize - MIN_ROW_HEIGHT);
+    for (auto& wd : others)
+        wd->windowSize = MIN_ROW_HEIGHT + (above > 0.001F ? SPARE * std::max(0.F, wd->windowSize - MIN_ROW_HEIGHT) / above : SPARE / N);
+    w->windowSize = share;
 }
 
 void SColumnData::down(SP<SScrollingWindowData> w) {
-    if (windowDatas.empty())
-        return;
-
-    for (size_t i = 0; i + 1 < windowDatas.size(); ++i) {
-        if (windowDatas[i] != w)
-            continue;
-
-        std::swap(windowDatas[i], windowDatas[i + 1]);
-        break;
-    }
+    if (const auto OTHER = next(w))
+        std::iter_swap(std::ranges::find(windowDatas, w), std::ranges::find(windowDatas, OTHER));
 }
 
 // Minimized windows (hidden, e.g. by hyprflow) stay in their column so they
@@ -1322,21 +1334,31 @@ void CScrollingLayout::resizeTarget(const Vector2D& delta, SP<Layout::ITarget> t
     const auto NEXT_COLUMN = m_scrollingData->next(CURR_COLUMN);
     const auto PREV_COLUMN = m_scrollingData->prev(CURR_COLUMN);
 
+    // This column grows by `grow`, the one across the divider shrinks by as much: when either is
+    // at its limit the divider stops, instead of one of them going on alone.
+    const auto resizeWith = [&](const SP<SColumnData>& other, float grow) {
+        float lo = MIN_COLUMN_WIDTH - CURR_COLUMN->columnWidth, hi = MAX_COLUMN_WIDTH - CURR_COLUMN->columnWidth;
+        if (other) {
+            lo = std::max(lo, other->columnWidth - MAX_COLUMN_WIDTH);
+            hi = std::min(hi, other->columnWidth - MIN_COLUMN_WIDTH);
+        }
+        grow = std::clamp(grow, std::min(lo, 0.F), std::max(hi, 0.F));
+        CURR_COLUMN->columnWidth += grow;
+        if (other)
+            other->columnWidth -= grow;
+    };
+
     switch (corner) {
         // An edge shared with a neighbouring column moves the divider between
         // them; an outer edge (first/last column) resizes the column alone.
         case Layout::CORNER_BOTTOMLEFT:
         case Layout::CORNER_TOPLEFT: {
-            if (PREV_COLUMN)
-                PREV_COLUMN->columnWidth = std::clamp(PREV_COLUMN->columnWidth + (float)DELTA_AS_PERC.x, MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
-            CURR_COLUMN->columnWidth = std::clamp(CURR_COLUMN->columnWidth - (float)DELTA_AS_PERC.x, MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+            resizeWith(PREV_COLUMN, -(float)DELTA_AS_PERC.x);
             break;
         }
         case Layout::CORNER_BOTTOMRIGHT:
         case Layout::CORNER_TOPRIGHT: {
-            if (NEXT_COLUMN)
-                NEXT_COLUMN->columnWidth = std::clamp(NEXT_COLUMN->columnWidth - (float)DELTA_AS_PERC.x, MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
-            CURR_COLUMN->columnWidth = std::clamp(CURR_COLUMN->columnWidth + (float)DELTA_AS_PERC.x, MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH);
+            resizeWith(NEXT_COLUMN, (float)DELTA_AS_PERC.x);
             break;
         }
 
@@ -1680,24 +1702,10 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
         auto applyRowSize = [&](float targetSize) {
             targetSize = std::clamp(targetSize, MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
             // column_scroll: heights are independent, the column just gets taller/shorter.
-            if (!g_config.column_scroll->value() && COL->windowDatas.size() > 1) {
-                const float currentOthers = 1.0f - WDATA->windowSize;
-                const float newOthers     = 1.0f - targetSize;
-                if (currentOthers > 0.0f) {
-                    const float scale = newOthers / currentOthers;
-                    for (auto& wd : COL->windowDatas) {
-                        if (wd != WDATA)
-                            wd->windowSize = std::clamp(wd->windowSize * scale, MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
-                    }
-                } else {
-                    const float equalShare = newOthers / (float)(COL->windowDatas.size() - 1);
-                    for (auto& wd : COL->windowDatas) {
-                        if (wd != WDATA)
-                            wd->windowSize = std::clamp(equalShare, MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
-                    }
-                }
-            }
-            WDATA->windowSize = targetSize;
+            if (g_config.column_scroll->value())
+                WDATA->windowSize = targetSize;
+            else
+                COL->setShare(WDATA, targetSize);
             m_scrollingData->fitRow(COL, WDATA);
             m_scrollingData->recalculate();
         };
@@ -1783,14 +1791,14 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
 
             size_t LEN = 0;
             for (const auto& c : m_scrollingData->columns) {
-                if (c->pinned == PIN_NONE)
+                if (c->pinned == PIN_NONE && !c->minimized())
                     LEN++;
             }
             if (LEN == 0)
                 return {};
 
             for (const auto& c : m_scrollingData->columns) {
-                if (c->pinned == PIN_NONE)
+                if (c->pinned == PIN_NONE && !c->minimized())
                     c->columnWidth = 1.F / (float)LEN;
             }
 
@@ -2057,15 +2065,22 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
         const std::string& direction  = ARGS[1];
         int64_t            target_idx = -1;
 
-        if (direction == "l")
-            target_idx = (current_idx == 0) ? (col_count - 1) : (current_idx - 1);
-        else if (direction == "r")
-            target_idx = (current_idx == (int64_t)col_count - 1) ? 0 : (current_idx + 1);
-        else
+        if (direction != "l" && direction != "r")
             return {};
-
-        // A finger can push to an end, never through it to the opposite side.
-        if (ARGS[2] == "nowrap" && ((direction == "l" && current_idx == 0) || (direction == "r" && current_idx + 1 == (int64_t)col_count)))
+        // The next column that shows: past ones whose windows are all minimized.
+        const int64_t STEP = direction == "l" ? -1 : 1;
+        for (int64_t i = 1; i < (int64_t)col_count; ++i) {
+            const int64_t RAW = current_idx + STEP * i;
+            // A finger can push to an end, never through it to the opposite side.
+            if (ARGS[2] == "nowrap" && (RAW < 0 || RAW >= (int64_t)col_count))
+                break;
+            const int64_t AT = (RAW + (int64_t)col_count) % (int64_t)col_count;
+            if (!m_scrollingData->columns[AT]->minimized()) {
+                target_idx = AT;
+                break;
+            }
+        }
+        if (target_idx == -1)
             return {};
 
         std::swap(m_scrollingData->columns[current_idx], m_scrollingData->columns[target_idx]);
@@ -2248,24 +2263,26 @@ std::optional<Vector2D> CScrollingLayout::predictSizeForNewTarget() {
     double width = 0, height = USABLE.h;
     if (COL && !COL->collapsed && stackNewWindows()) {
         // Joins the focused column.
-        const size_t N = COL->windowDatas.size() + 1;
+        const size_t N = std::ranges::count_if(COL->windowDatas, [](const auto& wd) { return !wd->minimized(); }) + 1;
         width          = DATA->colWidth(COL, USABLE.w);
         if (g_config.column_scroll->value()) {
             // Opens below the focused window: a peek for the window above, and
             // one for a window below unless the focused one is the last.
             const double PEEK_V = std::clamp((double)g_config.peek_width->value(), 0.0, USABLE.h / 4.0);
-            const bool   BELOW  = FOCUSED && COL->idx(FOCUSED->target.lock()) + 1 < COL->windowDatas.size();
+            const bool   BELOW  = FOCUSED && COL->next(FOCUSED);
             height              = std::min(USABLE.h, std::clamp((double)g_config.window_default_height->value(), (double)MIN_ROW_HEIGHT, 1.0) *
                                                          (USABLE.h - PEEK_V * (BELOW ? 2.0 : 1.0)));
         } else
             height = USABLE.h / (double)N;
-    } else if (DATA->columns.empty() && g_config.fullscreen_on_one_column->value())
+    } else if (DATA->shownColumns() == 0 && g_config.fullscreen_on_one_column->value())
         width = USABLE.w;
     else {
         // A new column, including stretch_to_fill with the column added.
         double flex = (USABLE.w - 2 * PEEK) * defaultColumnWidth(), fixed = 0, pinned = 0;
         double total = flex;
         for (const auto& C : DATA->columns) {
+            if (C->minimized())
+                continue;
             if (C->pinned != PIN_NONE)
                 pinned += DATA->colWidth(C, USABLE.w);
             else if (C->collapsed)
@@ -2322,10 +2339,9 @@ void CScrollingLayout::moveTargetTo(SP<Layout::ITarget> t, Math::eDirection dir,
     // Nowhere to go in this layout (alone at the strip's end, or at the
     // top/bottom of its column): like Hyprland's own layouts, move to the
     // monitor in that direction if binds:window_direction_monitor_fallback.
-    const size_t IDX     = COL->idx(t);
     const bool   AT_EDGE = (dir == Math::DIRECTION_LEFT && !m_scrollingData->prev(COL) && COL->windowDatas.size() == 1) ||
-        (dir == Math::DIRECTION_RIGHT && !m_scrollingData->next(COL) && COL->windowDatas.size() == 1) || (dir == Math::DIRECTION_UP && IDX == 0) ||
-        (dir == Math::DIRECTION_DOWN && IDX + 1 >= COL->windowDatas.size());
+        (dir == Math::DIRECTION_RIGHT && !m_scrollingData->next(COL) && COL->windowDatas.size() == 1) || (dir == Math::DIRECTION_UP && !COL->prev(DATA)) ||
+        (dir == Math::DIRECTION_DOWN && !COL->next(DATA));
     if (AT_EDGE) {
         static auto PMONITORFALLBACK = CConfigValue<Config::INTEGER>("binds:window_direction_monitor_fallback");
         const auto  PARENT           = m_parent.lock();

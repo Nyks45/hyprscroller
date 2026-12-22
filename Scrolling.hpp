@@ -54,6 +54,9 @@ struct SColumnData {
     void                                  setCollapsed(bool collapse);
     bool                                  has(SP<Layout::ITarget> t);
     size_t                                idx(SP<Layout::ITarget> t);
+    // Without column_scroll: `w` gets this share of the column, the other shown windows the rest,
+    // in the proportions they had and none below MIN_ROW_HEIGHT.
+    void                                  setShare(SP<SScrollingWindowData> w, float share);
 
     // index of lowest window that is above y.
     size_t                                idxForHeight(float y);

@@ -149,12 +149,22 @@ struct SRendererAccess : Render::IHyprRenderer {
 
 // At `alpha` (the overview's fade): minimized windows fade in and out with
 // it instead of popping up in their slots.
+// A window of another workspace is only outside this one: drawn as usual, rounded and fading.
 static void renderHiddenWindow(Render::CRenderContext& ctx, const PHLWINDOW& window, const PHLMONITOR& monitor, float alpha) {
     auto&       A     = window->presentation().alpha(Desktop::View::WINDOW_ALPHA_LAYOUT);
     const float SAVED = A->value();
     A->setValueAndWarp(SAVED * alpha);
     const auto RENDER = &SRendererAccess::renderWindow;
-    (g_pHyprRenderer.get()->*RENDER)(ctx, window, monitor, window->presentation().renderPresentation(), Time::steadyNow(), true, Render::RENDER_PASS_ALL, false, true);
+    // (where it's placed, not where its workspace slid off to)
+    auto presentation            = window->presentation().renderPresentation();
+    presentation.workspaceOffset = {};
+    const bool HIDDEN            = window->isHidden();
+    if (!HIDDEN) {
+        presentation.alphaVisible = alpha > 0.F;
+        presentation.alpha        = alpha;
+        presentation.fadeAlpha    = 1.F;
+    }
+    (g_pHyprRenderer.get()->*RENDER)(ctx, window, monitor, presentation, Time::steadyNow(), HIDDEN, Render::RENDER_PASS_ALL, false, HIDDEN);
     A->setValueAndWarp(SAVED);
 }
 
@@ -186,6 +196,18 @@ static PHLWINDOW windowOf(const SP<SScrollingWindowData>& data) {
 }
 
 static void markInOverview(const PHLWINDOW& w, bool on);
+
+// Hidden, but not minimized itself: a dialog hidden with its minimized window. It comes back
+// with that one, not by itself.
+static bool hiddenWithOwner(const PHLWINDOW& w) {
+    return w->isHidden() && !w->m_ruleApplicator->m_tagKeeper.isTagged("minimized", true) && w->backend().parent();
+}
+
+// On a workspace of its own that isn't on any screen now (not a drawer: those have their own keys).
+static bool onOtherWorkspace(const PHLWINDOW& w) {
+    const auto WS = w->m_workspace;
+    return WS && WS->type() != Workspace::eWorkspaceType::SPECIAL && !WS->visible();
+}
 
 static void restoreWindowToGoal(const PHLWINDOW& w) {
     if (!w)
@@ -332,7 +354,7 @@ void COverview::computeSlots() {
         return;
 
     const auto& DATA   = m_layout->m_scrollingData;
-    const CBox  WA     = PARENT->space()->workArea();
+    CBox        WA     = PARENT->space()->workArea();
     const CBox  USABLE = m_layout->usableArea();
 
     // Minimized windows get their real place here (drawn dimmed, see the
@@ -344,16 +366,10 @@ void COverview::computeSlots() {
         }
     } reset;
 
-    // No tiled windows but floating ones (desktop mode): a grid of them, like
-    // Windows' Task View, in reading order of where they are.
-    if (std::ranges::none_of(DATA->columns, [](const auto& c) { return !c->windowDatas.empty(); }) && !m_floating.empty()) {
-        std::vector<SP<SScrollingWindowData>> wins = m_floating;
-        std::ranges::sort(wins, [](const auto& a, const auto& b) {
-            const auto MA = a->layoutBox.middle(), MB = b->layoutBox.middle();
-            return std::abs(MA.y - MB.y) > 120 ? MA.y < MB.y : MA.x < MB.x;
-        });
-        const double ZOOM  = std::clamp((double)g_config.overview_zoom->value(), 0.1, 1.0);
-        const double AVAIL_W = WA.w - 2 * OV_MARGIN, AVAIL_H = WA.h - 2 * OV_MARGIN;
+    // Windows in a grid over `area`, each at its own scale.
+    const auto grid = [this](const std::vector<SP<SScrollingWindowData>>& wins, const SP<SColumnData>& column, const CBox& area) {
+        const double ZOOM    = std::clamp((double)g_config.overview_zoom->value(), 0.1, 1.0);
+        const double AVAIL_W = area.w - 2 * OV_MARGIN, AVAIL_H = area.h - 2 * OV_MARGIN;
         const size_t N       = wins.size();
 
         // The column count that gives the biggest thumbnails.
@@ -373,22 +389,46 @@ void COverview::computeSlots() {
         const size_t ROWS  = (N + bestCols - 1) / bestCols;
         const double CELLW = (AVAIL_W - OV_GAP * 3 * (bestCols - 1)) / bestCols, CELLH = (AVAIL_H - OV_GAP * 3 * (ROWS - 1)) / ROWS;
         const double GRID_H = ROWS * CELLH + (ROWS - 1) * OV_GAP * 3;
-        double       y      = WA.y + (WA.h - GRID_H) / 2.0;
+        double       y      = area.y + (area.h - GRID_H) / 2.0;
         for (size_t r = 0; r < ROWS; ++r) {
             const size_t FIRST = r * bestCols, COUNT = std::min(bestCols, N - FIRST);
             const double ROW_W = COUNT * CELLW + (COUNT - 1) * OV_GAP * 3;
-            double       x     = WA.x + (WA.w - ROW_W) / 2.0;
+            double       x     = area.x + (area.w - ROW_W) / 2.0;
             for (size_t i = FIRST; i < FIRST + COUNT; ++i) {
                 // Each window keeps its proportions, at its own scale in its cell.
                 const auto&  W     = wins[i];
                 const double SCALE = std::min({ZOOM, CELLW / std::max(1.0, W->layoutBox.w), CELLH / std::max(1.0, W->layoutBox.h)});
                 const Vector2D SZ  = W->layoutBox.size() * SCALE;
                 const CBox     BOX{x + (CELLW - SZ.x) / 2.0, y + (CELLH - SZ.y) / 2.0, SZ.x, SZ.y};
-                m_slots.push_back({.data = W, .column = m_floatingColumn, .box = BOX.copy().round()});
+                m_slots.push_back({.data = W, .column = column, .box = BOX.copy().round()});
                 x += CELLW + OV_GAP * 3;
             }
             y += CELLH + OV_GAP * 3;
         }
+    };
+
+    // Alt+Tab: the other workspaces' windows in rows below this one's (the whole screen when
+    // this one is empty).
+    if (!m_guests.empty()) {
+        const bool EMPTY = m_floating.empty() && std::ranges::none_of(DATA->columns, [](const auto& c) { return !c->windowDatas.empty(); });
+        const double H   = EMPTY ? WA.h : std::round(WA.h * 0.36);
+        grid(m_guests, m_guestColumn, CBox{WA.x, WA.y + WA.h - H, WA.w, H});
+        WA.h -= H;
+        if (EMPTY)
+            return;
+        // (the margin between the two is there once, not twice)
+        WA.h += OV_MARGIN / 2.0;
+    }
+
+    // No tiled windows but floating ones (desktop mode): a grid of them, like
+    // Windows' Task View, in reading order of where they are.
+    if (std::ranges::none_of(DATA->columns, [](const auto& c) { return !c->windowDatas.empty(); }) && !m_floating.empty()) {
+        std::vector<SP<SScrollingWindowData>> wins = m_floating;
+        std::ranges::sort(wins, [](const auto& a, const auto& b) {
+            const auto MA = a->layoutBox.middle(), MB = b->layoutBox.middle();
+            return std::abs(MA.y - MB.y) > 120 ? MA.y < MB.y : MA.x < MB.x;
+        });
+        grid(wins, m_floatingColumn, WA);
         return;
     }
 
@@ -515,6 +555,7 @@ void COverview::finishClosing() {
     m_closeEntries.clear();
     m_slots.clear();
     m_floating.clear();
+    m_guests.clear();
     for (const auto& r : m_marked) {
         if (const auto W = r.lock())
             markInOverview(W, false);
@@ -559,7 +600,7 @@ void COverview::apply(bool instant) {
 
         // Start from wherever the window is drawn right now, so retargeting
         // mid-animation (opening/closing windows, drops) is smooth.
-        const bool APPEAR  = DATA->parked || DATA->layoutBox.empty() || WINDOW->isHidden();
+        const bool APPEAR  = DATA->parked || DATA->layoutBox.empty() || WINDOW->isHidden() || isGuest(DATA);
         const CBox CURRENT = realWindowBox(WINDOW);
 
         anims[WINDOW.get()] = {.from = APPEAR ? TO : CURRENT, .to = TO};
@@ -632,6 +673,58 @@ bool COverview::isFloating(const SP<SScrollingWindowData>& data) const {
     return data && m_floatingColumn && data->column.lock() == m_floatingColumn;
 }
 
+// Its title; for a window on another workspace also which.
+std::string COverview::labelFor(const SP<SScrollingWindowData>& data) const {
+    const auto W = windowOf(data);
+    if (!W)
+        return "";
+    const auto& TITLE = W->metadata().title();
+    return isGuest(data) && W->m_workspace ? std::format("{}  ·  {}", W->m_workspace->addressableName(), TITLE) : TITLE;
+}
+
+bool COverview::isGuest(const SP<SScrollingWindowData>& data) const {
+    return data && m_guestColumn && data->column.lock() == m_guestColumn;
+}
+
+// Alt+Tab: the windows of the workspaces that aren't shown, last used first.
+void COverview::collectGuests() {
+    m_guests.clear();
+    if (!m_switchMode || !g_config.switch_all_workspaces->value())
+        return;
+    if (!m_guestColumn) {
+        m_guestColumn       = makeShared<SColumnData>(m_layout);
+        m_guestColumn->self = m_guestColumn;
+    }
+    const auto add = [&](const PHLWINDOW& w) {
+        if (!w || !w->mapped() || !w->layoutTarget() || !onOtherWorkspace(w) || hiddenWithOwner(w) || (w->backend().isX11() && w->backend().traits().overrideRedirect) ||
+            std::ranges::any_of(m_guests, [&](const auto& g) { return windowOf(g) == w; }))
+            return;
+        auto data       = makeShared<SScrollingWindowData>(w->layoutTarget(), m_guestColumn);
+        data->layoutBox = realGoalBox(w);
+        m_guests.push_back(data);
+    };
+    const auto& HISTORY = Desktop::History::windowTracker()->fullHistory(); // oldest first
+    for (size_t i = HISTORY.size(); i-- > 0;)
+        add(HISTORY[i].lock());
+    for (const auto& w : Desktop::windowState()->windows())
+        add(w);
+}
+
+// To a window on any workspace, as clicking its notification would.
+void COverview::goTo(const PHLWINDOW& w) {
+    if (!w || !w->mapped())
+        return;
+    if (w->isHidden()) {
+        if (w->m_workspace && !w->m_workspace->visible())
+            (void)Config::Actions::changeWorkspace(w->m_workspace);
+        restoreMinimized(w);
+        return;
+    }
+    (void)Config::Actions::focus(w);
+    if (w->isFloating())
+        Desktop::windowState()->raise(w);
+}
+
 // The workspace's floating windows (desktop mode), with where they are now.
 void COverview::collectFloating() {
     m_floating.clear();
@@ -644,7 +737,7 @@ void COverview::collectFloating() {
     if (!WS)
         return;
     for (const auto& w : Desktop::windowState()->windows()) {
-        if (!w->mapped() || !w->isFloating() || w->m_workspace != WS || (w->backend().isX11() && w->backend().traits().overrideRedirect) || !w->layoutTarget())
+        if (!w->mapped() || !w->isFloating() || w->m_workspace != WS || (w->backend().isX11() && w->backend().traits().overrideRedirect) || !w->layoutTarget() || hiddenWithOwner(w))
             continue;
         auto data       = makeShared<SScrollingWindowData>(w->layoutTarget(), m_floatingColumn);
         data->layoutBox = CBox{w->positionAnimation()->goal(), w->sizeAnimation()->goal()};
@@ -746,16 +839,21 @@ void COverview::switchWindows(bool reverse) {
 }
 
 void COverview::showSwitcher(int steps) {
+    m_switchMode = true; // (open() shows the other workspaces' windows too then)
     open();
-    if (!m_active)
+    if (!m_active) {
+        m_switchMode = false;
         return;
-    m_switchMode = true;
+    }
     m_altTimer->updateTimeout(std::chrono::milliseconds(25));
     // Starts on the window used before this one (or further back after more
     // Tabs), like Alt+Tab.
     const auto ORDER = mruOrder();
     if (ORDER.empty())
         return;
+    // (nothing focused here: the first step is the last window used)
+    if (steps > 0 && windowOf(ORDER.front()) != Desktop::focusState()->window())
+        --steps;
     const int N = (int)ORDER.size();
     select(ORDER[((steps % N) + N) % N]);
 }
@@ -766,11 +864,13 @@ void COverview::quickSwitch(int steps) {
     if (!WS)
         return;
 
-    // This workspace's windows (minimized ones too, as in the switcher), most
+    // This workspace's windows, or all (minimized ones too, as in the switcher), most
     // recently used first.
+    const bool             ALL = g_config.switch_all_workspaces->value();
     std::vector<PHLWINDOW> order;
     const auto             add = [&](const PHLWINDOW& w) {
-        if (w && w->mapped() && w->m_workspace == WS && std::ranges::find(order, w) == order.end())
+        if (w && w->mapped() && (w->m_workspace == WS || (ALL && w->m_workspace && w->m_workspace->type() != Workspace::eWorkspaceType::SPECIAL)) && !hiddenWithOwner(w) &&
+            !(w->backend().isX11() && w->backend().traits().overrideRedirect) && std::ranges::find(order, w) == order.end())
             order.push_back(w);
     };
     const auto& HISTORY = Desktop::History::windowTracker()->fullHistory(); // oldest first
@@ -780,12 +880,21 @@ void COverview::quickSwitch(int steps) {
         add(w);
     // Minimized ones last (see mruOrder()).
     std::ranges::stable_partition(order, [](const PHLWINDOW& w) { return !w->isHidden(); });
-    if (order.size() < 2)
+    if (order.empty())
         return;
 
+    // From an empty workspace the first step goes to the last window used, not past it
+    const auto FW   = Desktop::focusState()->window();
+    const bool HERE = FW && order.front() == FW;
+    if (!HERE && steps > 0)
+        --steps;
     const int  N = (int)order.size();
     const auto W = order[((steps % N) + N) % N];
-    if (W->isHidden())
+    if (W == FW)
+        return;
+    if (W->m_workspace != WS)
+        goTo(W);
+    else if (W->isHidden())
         restoreMinimized(W);
     else if (W->isFloating()) {
         Desktop::focusState()->fullWindowFocus(W, Desktop::FOCUS_REASON_OTHER);
@@ -833,7 +942,8 @@ void COverview::open() {
 
     collectFloating();
     const bool TILED = std::ranges::any_of(m_layout->m_scrollingData->columns, [](const auto& c) { return !c->windowDatas.empty(); });
-    if (!TILED && m_floating.empty())
+    collectGuests();
+    if (!TILED && m_floating.empty() && m_guests.empty())
         return;
 
     // Remember a fullscreen/maximized window without exiting fullscreen: its
@@ -855,7 +965,7 @@ void COverview::open() {
     else if (TILED)
         m_selected = std::ranges::find_if(m_layout->m_scrollingData->columns, [](const auto& c) { return !c->windowDatas.empty(); })->get()->windowDatas.front();
     else
-        m_selected = m_floating.front();
+        m_selected = m_floating.empty() ? m_guests.front() : m_floating.front();
     m_highlightLast    = {};
     m_dragging.reset();
     m_pressed       = false;
@@ -1033,7 +1143,7 @@ void COverview::open() {
             return;
         }
 
-        if (m_pressed && !m_dragMoved && pos.distance(m_pressPos) > OV_DRAG_THRESHOLD && m_dragging.lock() && !isFloating(m_dragging.lock())) {
+        if (m_pressed && !m_dragMoved && pos.distance(m_pressPos) > OV_DRAG_THRESHOLD && m_dragging.lock() && !isFloating(m_dragging.lock()) && !isGuest(m_dragging.lock())) {
             m_dragMoved = true;
             // Lift the dragged window out of the animation and above its
             // neighbours.
@@ -1147,12 +1257,11 @@ void COverview::open() {
     m_closeListener = Event::bus()->m_events.window.close.listen([this](PHLWINDOW w) {
         if (!m_active || !w)
             return;
-        const auto BEFORE = m_floating.size();
-        std::erase_if(m_floating, [&](const auto& d) {
+        const auto GONE = [&](const auto& d) {
             const auto W = windowOf(d);
             return !W || W == w;
-        });
-        if (m_floating.size() != BEFORE)
+        };
+        if (std::erase_if(m_floating, GONE) + std::erase_if(m_guests, GONE) > 0)
             g_pEventLoopManager->doLater([this, SESSION = WP<bool>{m_session}] {
                 if (const auto S = SESSION.lock(); S && *S)
                     apply();
@@ -1219,7 +1328,7 @@ void COverview::open() {
                 for (const auto& SLOT : m_slots) {
                     const auto DATA   = SLOT.data.lock();
                     const auto WINDOW = windowOf(DATA);
-                    if (WINDOW && WINDOW->isHidden() && WINDOW->mapped())
+                    if (WINDOW && (WINDOW->isHidden() || isGuest(DATA)) && WINDOW->mapped())
                         renderHiddenWindow(ctx, WINDOW, MON, overlayAlpha());
                 }
             }
@@ -1271,6 +1380,22 @@ void COverview::close(SP<SScrollingWindowData> pick) {
     suppressHeldReleaseBinds();
     if (!m_active)
         return;
+
+    // Elsewhere: this workspace zooms back in as the view slides over to that one
+    if (isGuest(pick)) {
+        const auto W = windowOf(pick);
+        close(nullptr);
+        goTo(W);
+        return;
+    }
+
+    // The other workspaces' windows back to where they are there
+    for (const auto& g : m_guests) {
+        if (const auto W = windowOf(g); W && W->mapped())
+            restoreWindowToGoal(W);
+    }
+    std::erase_if(m_slots, [this](const SSlot& s) { return isGuest(s.data.lock()); });
+    m_guests.clear();
 
     const auto PICK_WIN = windowOf(pick);
     m_closeEntries.clear();
@@ -1421,7 +1546,7 @@ void COverview::moveSelection(Math::eDirection dir) {
     const auto               COL = SLOT->column.lock();
     SP<SScrollingWindowData> next;
 
-    if (!COL || COL == m_floatingColumn || m_columnSlots.empty()) {
+    const auto               nearest = [&] {
         const Vector2D CUR       = SLOT->box.middle();
         double         bestScore = INFINITY;
         for (const auto& S : m_slots) {
@@ -1447,6 +1572,9 @@ void COverview::moveSelection(Math::eDirection dir) {
                 next      = D;
             }
         }
+    };
+    if (!COL || COL == m_floatingColumn || COL == m_guestColumn || m_columnSlots.empty()) {
+        nearest();
         select(next);
         return;
     }
@@ -1455,7 +1583,11 @@ void COverview::moveSelection(Math::eDirection dir) {
         next = COL ? COL->prev(CURRENT) : nullptr;
     else if (dir == Math::DIRECTION_DOWN)
         next = COL ? COL->next(CURRENT) : nullptr;
-    else {
+    if (dir == Math::DIRECTION_UP || dir == Math::DIRECTION_DOWN) {
+        // Past the column's end: the other workspaces' windows below
+        if (!next && !m_guests.empty())
+            nearest();
+    } else {
         // Neighbouring column on screen, then the window there closest to the
         // current one vertically.
         size_t colIdx = 0;
@@ -1608,7 +1740,7 @@ void COverview::setMenuItems(std::vector<SMenuItem>&& items) {
 
 void COverview::openMenu(const SP<SScrollingWindowData>& data, const Vector2D& pos) {
     // The menu's items are column operations; floating windows have none.
-    if (!data || isFloating(data))
+    if (!data || isFloating(data) || isGuest(data))
         return;
     select(data);
     m_menuOpen   = true;
@@ -1754,14 +1886,10 @@ std::vector<COverview::SMenuItem> COverview::rootMenu(const SP<SScrollingWindowD
                                                         return;
                                                     // Same rules as rowresize: independent heights with
                                                     // column_scroll, otherwise the others share the rest.
-                                                    if (!g_config.column_scroll->value() && C2->windowDatas.size() > 1) {
-                                                        const float OTHERS = 1.F - D2->windowSize;
-                                                        for (auto& wd : C2->windowDatas) {
-                                                            if (wd != D2)
-                                                                wd->windowSize = OTHERS > 0 ? wd->windowSize * (1.F - H) / OTHERS : (1.F - H) / (C2->windowDatas.size() - 1);
-                                                        }
-                                                    }
-                                                    D2->windowSize = H;
+                                                    if (g_config.column_scroll->value())
+                                                        D2->windowSize = H;
+                                                    else
+                                                        C2->setShare(D2, H);
                                                     apply();
                                                 },
                                                 .checked = D && std::abs(D->windowSize - H) < 0.01F});
@@ -2006,7 +2134,7 @@ void COverview::draw(Render::CRenderContext& ctx, eRenderStage stage) {
         // Size the label for the window's slot, not its animated box: the box
         // changes every frame of the zoom and would re-render the text each time.
         const CBox BOX = global.copy().translate(-MON->m_position).scale(SCALE).round();
-        const auto TEX = BOX.w > 1 ? text(WINDOW->metadata().title(), (int)std::round((SLOT.box.w - 32) * SCALE)) : nullptr;
+        const auto TEX = BOX.w > 1 ? text(labelFor(DATA), (int)std::round((SLOT.box.w - 32) * SCALE)) : nullptr;
         if (!TEX)
             continue;
 

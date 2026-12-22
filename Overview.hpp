@@ -108,6 +108,13 @@ class COverview {
     void                                                   closeSelected();
     bool                                                   isFloating(const SP<SScrollingWindowData>& data) const;
     void                                                   collectFloating();
+    // Alt+Tab: windows of the workspaces that aren't shown, standing in likewise.
+    SP<SColumnData>                                        m_guestColumn;
+    std::vector<SP<SScrollingWindowData>>                  m_guests;
+    bool                                                   isGuest(const SP<SScrollingWindowData>& data) const;
+    void                                                   collectGuests();
+    void                                                   goTo(const PHLWINDOW& w);
+    std::string                                            labelFor(const SP<SScrollingWindowData>& data) const;
     std::vector<SP<SScrollingWindowData>>                  mruOrder() const;
     std::vector<SColumnSlot>                               m_columnSlots;
 

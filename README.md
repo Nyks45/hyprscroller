@@ -104,6 +104,7 @@ All options live under `plugin:hyprscrolling:`, i.e. `plugin = { hyprscrolling =
 | `overview_animate` | bool | `true` | Animate the overview zoom (uses your `windowsMove` animation curve and speed) |
 | `overview_zoom` | float (0.1–1) | `0.5` | Largest overview scale. It zooms out further when needed so every window fits |
 | `overview_titles` | bool | `true` | Show window titles on the overview thumbnails |
+| `switch_all_workspaces` | bool | `true` | `overview switch` (Alt+Tab) also goes to windows on other workspaces; the switcher shows them in rows below this workspace's |
 | `overview_accent` | int (0xAARRGGBB) | `0xff89b4fa` | Colour of the highlight around the hovered/selected window in the overview |
 | `predict_size` | int (0/1) | `1` | Tell new windows their column size up front; 0 lets them open at their own size (for setups that float new windows, e.g. hyprflow's desktop mode) |
 | `peek_width` | int (px) | `0` | Keep this much of the neighbouring columns visible at each side, so off-screen windows stay visible and can be hovered/clicked. Column widths are fractions of the usable width minus the two peek strips |

@@ -40,6 +40,7 @@ struct SConfig {
     SP<Config::Values::CIntValue>    overview_titles;
     SP<Config::Values::CIntValue>    overview_accent;
     SP<Config::Values::CIntValue>    predict_size;
+    SP<Config::Values::CIntValue>    switch_all_workspaces;
 };
 
 inline SConfig g_config;

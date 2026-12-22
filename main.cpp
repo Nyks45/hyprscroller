@@ -63,6 +63,8 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_config.predict_size             = makeShared<Config::Values::CIntValue>("plugin:hyprscrolling:predict_size",
                                                                             "tell new windows their column size up front (0: let them pick their own, e.g. when they'll float)", 1);
 
+    g_config.switch_all_workspaces    = makeShared<Config::Values::CIntValue>("plugin:hyprscrolling:switch_all_workspaces", "Alt+Tab (overview switch) also goes to windows on other workspaces", 1);
+
     HyprlandAPI::addConfigValueV2(PHANDLE, g_config.fullscreen_on_one_column);
     HyprlandAPI::addConfigValueV2(PHANDLE, g_config.column_width);
     HyprlandAPI::addConfigValueV2(PHANDLE, g_config.window_default_height);
@@ -93,6 +95,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     HyprlandAPI::addConfigValueV2(PHANDLE, g_config.overview_titles);
     HyprlandAPI::addConfigValueV2(PHANDLE, g_config.overview_accent);
     HyprlandAPI::addConfigValueV2(PHANDLE, g_config.predict_size);
+    HyprlandAPI::addConfigValueV2(PHANDLE, g_config.switch_all_workspaces);
 
     bool success = HyprlandAPI::addTiledAlgo(PHANDLE, "hyprscrolling", &typeid(CScrollingLayout), []() -> UP<Layout::ITiledAlgorithm> {
         return makeUnique<CScrollingLayout>();
