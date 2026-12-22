@@ -53,6 +53,17 @@ class COverview {
     void close(SP<SScrollingWindowData> pick);
     // Close, picking the keyboard selection.
     void confirm();
+    // A finger pulls the overview out (hyprflow: up from the bottom edge, or a
+    // multi-finger swipe or pinch): the zoom follows it instead of a curve.
+    // In px, the lower edge of the windows stays under the finger; a share is
+    // for gestures without a distance. Letting go settles it at the nearer
+    // end, a flick (px per ms, up positive) deciding. The one being pulled is
+    // found by pulled(), whatever has the focus meanwhile.
+    void              pullBegin();
+    void              pullTo(double px);
+    void              pullToShare(double share);
+    void              pullEnd(double velocity);
+    static COverview* pulled();
     // (Re)target every window to its overview slot. recalculate() calls this
     // while the overview is open, so windows opening/closing stay in place.
     void apply(bool instant = false);
@@ -85,6 +96,13 @@ class COverview {
     bool                                                   m_active  = false;
     bool                                                   m_overlay = false; // drawn while open and while fading out
     std::chrono::steady_clock::time_point                  m_fadeStart;
+    float                                                  m_fadeFrom = 0.F; // the backdrop's alpha when the fade (in or out) began
+
+    bool                                                   m_pulling    = false;
+    bool                                                   m_settling   = false; // let go past the end: glides back to it
+    double                                                 m_pull       = 0.0;   // 0 .. 1, a little more when pulled on
+    double                                                 m_pullPx     = 0.0;
+    double                                                 m_pullTravel = 1.0;   // px from full size to thumbnails
 
     std::vector<SSlot>                                     m_slots;
     // Floating windows (desktop mode) stand in as window data of a column that
@@ -104,6 +122,7 @@ class COverview {
     void                                                   showSwitcher(int steps);
     // The selected window's close button (global logical), and its hover.
     CBox                                                   closeButtonBox(const CBox& thumb) const;
+    bool                                                   onCloseButton(const CBox& thumb, const Vector2D& pos) const;
     bool                                                   m_closeHover = false;
     void                                                   closeSelected();
     bool                                                   isFloating(const SP<SScrollingWindowData>& data) const;

@@ -2238,7 +2238,24 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
         // "overview switch [prev]": Alt+Tab (closes on releasing Alt).
         if (ARGS[1] == "switch")
             m_overview->switchWindows(ARGS[2] == "prev");
-        else
+        else if (ARGS[1] == "pull" || ARGS[1] == "release") {
+            // "overview pull begin", then "overview pull PX" (or "share S") as the finger
+            // moves, and "overview release VELOCITY" (px per ms, up positive)
+            if (ARGS[2] == "begin") {
+                m_overview->pullBegin();
+                return {};
+            }
+            const auto PULLED = COverview::pulled();
+            const auto NUM    = [](const std::string& s) { return std::strtod(s.c_str(), nullptr); };
+            if (!PULLED)
+                return {};
+            if (ARGS[1] == "release")
+                PULLED->pullEnd(NUM(ARGS[2]));
+            else if (ARGS[2] == "share")
+                PULLED->pullToShare(NUM(ARGS[3]));
+            else
+                PULLED->pullTo(NUM(ARGS[2]));
+        } else
             m_overview->toggle();
     }
     return {};

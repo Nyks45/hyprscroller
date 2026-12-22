@@ -60,6 +60,15 @@ constexpr float  OV_DIM             = 0.45F;
 constexpr int    OV_SWITCH_DELAY_MS = 150;  // Alt+Tab held this long shows the switcher
 constexpr double OV_CLOSE_SIZE      = 26.0; // close button on the selected thumbnail
 
+// Pulled out by a finger: at least this far (px); how far ahead a flick aims
+// (ms), and how fast one down puts it away (px per ms).
+constexpr double OV_PULL_MIN      = 160.0;
+constexpr double OV_PULL_GLIDE_MS = 160.0;
+constexpr double OV_PULL_FLICK    = 0.35;
+
+// The overview under a finger, if any
+static COverview* g_pulled = nullptr;
+
 // Right-click menu, logical px.
 constexpr double MENU_WIDTH    = 250.0;
 constexpr double MENU_ITEM_H   = 30.0;
@@ -226,6 +235,8 @@ COverview::COverview(CScrollingLayout* layout) : m_layout(layout) {
 }
 
 COverview::~COverview() {
+    if (g_pulled == this)
+        g_pulled = nullptr;
     m_renderListener.reset();
     m_consumedKeys.clear();
     m_keyListener.reset();
@@ -341,8 +352,10 @@ void COverview::damage() const {
 float COverview::overlayAlpha() const {
     if (!g_config.overview_animate->value())
         return m_active ? 1.F : 0.F;
+    if (m_pulling)
+        return m_fadeFrom + (1.F - m_fadeFrom) * (float)std::clamp(m_pull, 0.0, 1.0);
     const float T = std::clamp((float)msSince(m_fadeStart) / OV_FADE_MS, 0.F, 1.F);
-    return m_active ? T : 1.F - T;
+    return m_active ? m_fadeFrom + (1.F - m_fadeFrom) * T : m_fadeFrom * (1.F - T);
 }
 
 void COverview::computeSlots() {
@@ -603,7 +616,9 @@ void COverview::apply(bool instant) {
         const bool APPEAR  = DATA->parked || DATA->layoutBox.empty() || WINDOW->isHidden() || isGuest(DATA);
         const CBox CURRENT = realWindowBox(WINDOW);
 
-        anims[WINDOW.get()] = {.from = APPEAR ? TO : CURRENT, .to = TO};
+        // (under a finger the start stays: the finger sets how far along it is)
+        const bool KEEP     = m_pulling && PREV != m_anims.end();
+        anims[WINDOW.get()] = {.from = KEEP ? PREV->second.from : APPEAR ? TO : CURRENT, .to = TO};
         DATA->parked        = false;
     }
     changed = changed || anims.size() != m_anims.size();
@@ -621,7 +636,10 @@ void COverview::apply(bool instant) {
     m_anims = std::move(anims);
     m_progress->setCallbackOnEnd([](auto) {}, false);
 
-    if (instant || !g_config.overview_animate->value()) {
+    if (m_pulling) {
+        m_progress->setValueAndWarp((float)m_pull);
+        step();
+    } else if (instant || !g_config.overview_animate->value()) {
         m_progress->setValueAndWarp(1.F);
         step();
     } else {
@@ -636,7 +654,7 @@ void COverview::step() {
     if (!m_active && !m_closing)
         return;
 
-    const float P = m_progress ? std::clamp(m_progress->value(), 0.F, 1.F) : 1.F;
+    const float P = m_progress ? std::clamp(m_progress->value(), 0.F, m_pulling || m_settling ? 1.1F : 1.F) : 1.F;
 
     if (m_active) {
         const auto DRAGGED = m_dragMoved ? m_dragging.lock() : nullptr;
@@ -959,6 +977,8 @@ void COverview::open() {
                 FOCUSED = f;
         }
     }
+    m_fadeFrom     = m_overlay ? overlayAlpha() : 0.F;
+    m_settling     = false;
     m_initialFocus = FOCUSED ? FOCUSED->target : WP<Layout::ITarget>{};
     if (FOCUSED)
         m_selected = FOCUSED;
@@ -1217,7 +1237,7 @@ void COverview::open() {
             return;
 
         if (PRESSED) {
-            if (const auto SEL_WIN = windowOf(m_selected.lock()); SEL_WIN && closeButtonBox(realWindowBox(SEL_WIN)).containsPoint(POS)) {
+            if (const auto SEL_WIN = windowOf(m_selected.lock()); SEL_WIN && onCloseButton(realWindowBox(SEL_WIN), POS)) {
                 closeSelected();
                 m_ignoreRelease = true;
                 return;
@@ -1349,9 +1369,94 @@ void COverview::stopInput() {
     m_closeListener.reset();
 }
 
+COverview* COverview::pulled() {
+    return g_pulled;
+}
+
+void COverview::pullBegin() {
+    if (m_active || m_pulling)
+        return;
+    m_pull    = 0.0;
+    m_pullPx  = 0.0;
+    m_pulling = true; // (open() then holds the zoom at m_pull)
+    open();
+    if (!m_active) {
+        m_pulling = false; // nothing to show here
+        return;
+    }
+    g_pulled = this;
+
+    // The way the windows' lower edge goes: the selected one's, or with that
+    // one higher up in a stack, the lowest's.
+    const auto MON    = monitor();
+    double     travel = 0.0;
+    for (const auto& SLOT : m_slots) {
+        const auto DATA = SLOT.data.lock();
+        const auto W    = windowOf(DATA);
+        const auto IT   = W ? m_anims.find(W.get()) : m_anims.end();
+        if (IT == m_anims.end() || W->isHidden() || isGuest(DATA))
+            continue;
+        const double D = (IT->second.from.y + IT->second.from.h) - (IT->second.to.y + IT->second.to.h);
+        if (DATA == m_selected.lock() && D >= OV_PULL_MIN) {
+            travel = D;
+            break;
+        }
+        travel = std::max(travel, D);
+    }
+    m_pullTravel = std::clamp(travel, OV_PULL_MIN, std::max(OV_PULL_MIN, (MON ? MON->m_size.y : 1000.0) * 0.45));
+}
+
+void COverview::pullTo(double px) {
+    if (!m_pulling || !m_active)
+        return;
+    m_pullPx       = std::max(0.0, px);
+    const double S = m_pullPx / m_pullTravel;
+    // Past the end it gives a little, ever less
+    m_pull = S <= 1.0 ? S : 1.0 + 0.08 * (1.0 - std::exp(-(S - 1.0) * 1.5));
+    if (m_progress)
+        m_progress->setValueAndWarp((float)m_pull);
+    step();
+}
+
+void COverview::pullToShare(double share) {
+    pullTo(share * m_pullTravel);
+}
+
+void COverview::pullEnd(double velocity) {
+    if (!m_pulling)
+        return;
+    const double AIM = m_pullPx + velocity * OV_PULL_GLIDE_MS;
+    if (!m_active || velocity < -OV_PULL_FLICK || AIM < m_pullTravel * 0.4) {
+        close(nullptr);
+        return;
+    }
+    m_fadeFrom  = overlayAlpha();
+    m_fadeStart = std::chrono::steady_clock::now();
+    m_pulling   = false;
+    m_settling  = true;
+    if (g_pulled == this)
+        g_pulled = nullptr;
+    if (m_progress) {
+        if (g_config.overview_animate->value())
+            *m_progress = 1.F;
+        else {
+            m_progress->setValueAndWarp(1.F);
+            step();
+        }
+    }
+    damage();
+}
+
 void COverview::confirm() {
     if (m_active)
         close(m_selected.lock());
+}
+
+// Drawn once the highlight has settled. A tap selects a thumbnail and presses there at once: its
+// button wasn't there to be aimed at. A little larger than it looks, for a finger.
+bool COverview::onCloseButton(const CBox& thumb, const Vector2D& pos) const {
+    const CBox BTN = closeButtonBox(thumb);
+    return !BTN.empty() && msSince(m_highlightStart) >= OV_HIGHLIGHT_MS && BTN.copy().expand(6).containsPoint(pos);
 }
 
 CBox COverview::closeButtonBox(const CBox& thumb) const {
@@ -1421,6 +1526,11 @@ void COverview::close(SP<SScrollingWindowData> pick) {
         return true;
     });
 
+    m_fadeFrom = overlayAlpha();
+    m_pulling  = false;
+    m_settling = false;
+    if (g_pulled == this)
+        g_pulled = nullptr;
     m_active = false;
     if (m_session)
         *m_session = false;
@@ -2022,7 +2132,8 @@ void COverview::draw(Render::CRenderContext& ctx, eRenderStage stage) {
         return;
 
     const float ALPHA   = overlayAlpha();
-    bool        animate = m_active ? ALPHA < 1.F : ALPHA > 0.F;
+    // (a finger holding it still needs no frames)
+    bool        animate = m_active ? ALPHA < 1.F && !m_pulling : ALPHA > 0.F;
 
     if (stage == RENDER_PRE_WINDOWS) {
         if (m_active) {
