@@ -2,9 +2,9 @@
 
 A scrolling (column-based) layout plugin for [Hyprland](https://hyprland.org/).
 
-Based on the `hyprscrolling` plugin from [hyprwm/hyprland-plugins](https://github.com/hyprwm/hyprland-plugins) (BSD-3-Clause), ported to the Hyprland 0.56 API and extended with extra features. The idea goes back to [hyprscroller](https://github.com/dawsers/hyprscroller) by dawsers. The Hyprland API port and parts of the implementation were developed with AI assistance. See [LICENSE](./LICENSE) for which license applies to what.
+Based on the `hyprscrolling` plugin from [hyprwm/hyprland-plugins](https://github.com/hyprwm/hyprland-plugins) (BSD-3-Clause), ported to the Hyprland 0.57 API and extended with extra features. The idea goes back to [hyprscroller](https://github.com/dawsers/hyprscroller) by dawsers. The Hyprland API port and parts of the implementation were developed with AI assistance. See [LICENSE](./LICENSE) for which license applies to what.
 
-> **Work in progress.** Core functionality is stable and daily-driven. Built and tested against Hyprland 0.56.2.
+> **Work in progress.** Core functionality is stable and daily-driven. Built and tested against Hyprland 0.57.2.
 
 ---
 
@@ -51,7 +51,7 @@ This produces `hyprscrolling.so` in the project directory.
 
 ### Load the plugin
 
-Lua config (`hyprland.lua`, Hyprland 0.56+):
+Lua config (`hyprland.lua`, Hyprland 0.57+):
 
 ```lua
 hl.plugin.load("/path/to/hyprscroller/hyprscrolling.so")
@@ -212,10 +212,12 @@ Send commands with the layout message dispatcher: `hl.dsp.layout("<message>")` i
 | Message | Description |
 |---|---|
 | `zen` | Show only the focused column (focus mode). Follows focus and new windows; toggle to exit |
-| `overview` | Toggle the overview: the workspace zooms out to show every column and window in place. Click a window (or move the highlight with arrows/hjkl/wheel and press Enter/Space) to focus it and zoom back in; Esc, Tab or a click on empty space closes. Drag a window onto another column to stack it there, or near a column's edge / past the ends to give it its own column. Works from fullscreen too: the fullscreen window leaves fullscreen and zooms out with the rest, and goes back to fullscreen if you pick it again (or press Esc). Right-click a window (or press the Menu key) for: focus, fullscreen, float, move to workspace, close, column width, window height, own column, move column left/right, pin/unpin, collapse/expand |
+| `overview` | Toggle the overview: the workspace zooms out to show every column and window in place. Click a window (or move the highlight with arrows/hjkl/wheel and press Enter/Space) to focus it and zoom back in; Esc, Tab or a click on empty space closes. Drag a window onto another column to stack it there, or near a column's edge / past the ends to give it its own column. Q or Delete (or the button on the highlighted one) closes a window. Works from fullscreen too: the fullscreen window zooms out with the rest and only leaves fullscreen if you pick another one. Super+L, Super+S, Print, Ctrl+Alt+Delete, Ctrl+Shift+Escape and the volume, brightness and media keys keep their meaning. Right-click a window (or press the Menu key) for: focus, fullscreen, float, move to workspace, close, column width, window height, own column, move column left/right, pin/unpin, collapse/expand |
 | `overview pull begin` / `overview pull PX` / `overview pull share S` / `overview release VEL` | The overview under a finger (used by hyprflow's touchscreen gestures): `begin` starts it at rest, `PX` is how far the finger has come up in logical px (the focused window's lower edge stays under it), `share` sets it as a part of the way (0 to 1), and `release` lets go at VEL px/ms (up is positive): it opens past 40 % of the way or with a flick, or falls back |
+| `overview close` | Close the overview; nothing when it isn't open |
+| `reveal` | Bring the focused window fully into view |
 | `overview_confirm` | Pick the highlighted window and close the overview |
-| `overview switch` / `overview switch prev` | Alt+Tab: open the overview with the most recently used window selected (or step to the next / previous one in that order); releasing Alt switches to it and closes. Bind it to `ALT + TAB` |
+| `overview switch` / `overview switch prev` | Alt+Tab: open the overview with the most recently used window selected (or step to the next / previous one in that order); releasing Alt switches to it and closes. Tapped (released within 150 ms) it switches without showing anything. Bind it to `ALT + TAB` |
 | `pin left` | Pin current column to the left screen edge (stays fixed while scrolling) |
 | `pin right` | Pin current column to the right screen edge |
 | `unpin` | Remove pin from current column |
@@ -241,7 +243,7 @@ hl.bind("SUPER + SHIFT + L", lm("movewindowto r"))
 hl.bind("SUPER + SHIFT + K", lm("movewindowto u"))
 hl.bind("SUPER + SHIFT + J", lm("movewindowto d"))
 hl.bind("SUPER + P", lm("promote"))
-hl.bind("SUPER + J", lm("placement toggle")) -- new windows: own column <-> stack
+hl.bind("SUPER + Y", lm("placement toggle")) -- new windows: own column <-> stack
 
 -- Column resize
 hl.bind("SUPER + equal", lm("colresize +0.05"))

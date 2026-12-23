@@ -199,6 +199,10 @@ class COverview {
     CHyprSignalListener                                        m_moveListener;
     CHyprSignalListener                                        m_axisListener;
     CHyprSignalListener                                        m_closeListener; // floating windows closing while open
+    CHyprSignalListener                                        m_openListener;
+    double m_scrolled = 0; // towards the next step
+    uint32_t m_scrollMs = 0;
+    wl_pointer_axis m_scrollAxis = WL_POINTER_AXIS_VERTICAL_SCROLL;
     CHyprSignalListener                                        m_renderListener;
 
     PHLMONITOR                                                 monitor() const;

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <optional>
+#include <utility>
 #include <format>
 #include <linux/input-event-codes.h>
 
@@ -70,8 +72,20 @@ static bool staysGlobal(xkb_keysym_t sym) {
         return true;
     if (sym >= 0x10080000 && sym <= 0x1008FFFF)
         return sym < XKB_KEY_XF86Launch0 || sym > XKB_KEY_XF86LaunchF;
+    // SUPER + L too: it must always lock
     const auto KB = g_pSeatManager->m_keyboard.lock();
-    return sym == XKB_KEY_s && KB && (KB->getModifiers() & Input::HL_MODIFIER_META);
+    return (sym == XKB_KEY_s || sym == XKB_KEY_l) && KB && (KB->getModifiers() & Input::HL_MODIFIER_META);
+}
+
+// CTRL + ALT + Delete, CTRL + SHIFT + Escape: the task manager, not "close this window" or "back"
+static bool opensTaskManager(xkb_keysym_t sym) {
+    const auto KB = g_pSeatManager->m_keyboard.lock();
+    if (!KB)
+        return false;
+    const auto MODS = KB->getModifiers();
+    if (!(MODS & Input::HL_MODIFIER_CTRL))
+        return false;
+    return (sym == XKB_KEY_Delete && (MODS & Input::HL_MODIFIER_ALT)) || (sym == XKB_KEY_Escape && (MODS & Input::HL_MODIFIER_SHIFT));
 }
 
 using namespace Render::GL;
@@ -80,6 +94,8 @@ using namespace Render::GL;
 constexpr double OV_MARGIN          = 48.0; // free space around the strip
 constexpr double OV_GAP             = 10.0; // space between thumbnails
 constexpr double OV_DRAG_THRESHOLD  = 8.0;  // pointer travel before a press becomes a drag
+constexpr double OV_PRESS_SLOP      = 24.0; // ...and one on a window that can't be dragged isn't a click any more
+constexpr double OV_SCROLL_STEP     = 60.0; // touchpad scrolling per window
 constexpr double OV_NEW_COLUMN_EDGE = 0.2;  // drop in the outer 20% of a column -> new column beside it
 constexpr int    OV_FADE_MS         = 220;  // backdrop/label fade
 constexpr int    OV_HIGHLIGHT_MS    = 110;  // highlight slide between windows
@@ -177,31 +193,48 @@ static CBox fitPreviewBox(const CBox& target, const Vector2D& realSize) {
     return CBox{target.middle() - SZ / 2.0, SZ};
 }
 
-// IHyprRenderer::renderWindow is protected; its "standalone" mode is the only
-// way to draw a hidden window. Reach it through a derived class's using-declaration.
+// IHyprRenderer::renderWindow is protected. Reach it through a derived class's using-declaration.
 struct SRendererAccess : Render::IHyprRenderer {
     using Render::IHyprRenderer::renderWindow;
 };
 
+// Hyprland draws a hidden window only "standalone": square corners, always at full strength. To
+// have it rounded and fading like the others it counts as shown while its pass element is made.
+// (setHidden() does more than set the flag. Naming a private member here is allowed.)
+template <auto MEMBER>
+struct SHiddenAccess {
+    friend bool& hiddenFlag(Desktop::View::CWindow& w) {
+        return w.*MEMBER;
+    }
+};
+template struct SHiddenAccess<&Desktop::View::CWindow::m_hidden>;
+bool& hiddenFlag(Desktop::View::CWindow& w);
+
 // At `alpha` (the overview's fade): minimized windows fade in and out with
 // it instead of popping up in their slots.
 // A window of another workspace is only outside this one: drawn as usual, rounded and fading.
-static void renderHiddenWindow(Render::CRenderContext& ctx, const PHLWINDOW& window, const PHLMONITOR& monitor, float alpha) {
-    auto&       A     = window->presentation().alpha(Desktop::View::WINDOW_ALPHA_LAYOUT);
-    const float SAVED = A->value();
-    A->setValueAndWarp(SAVED * alpha);
+// `box`: there instead of where the window is (a minimized one is already back in its place while the overview fades out).
+static void renderHiddenWindow(Render::CRenderContext& ctx, const PHLWINDOW& window, const PHLMONITOR& monitor, float alpha, const std::optional<CBox>& box = std::nullopt) {
     const auto RENDER = &SRendererAccess::renderWindow;
+    const auto POS    = window->positionAnimation()->value();
+    const auto SIZE   = window->sizeAnimation()->value();
+    if (box) {
+        window->positionAnimation()->value() = box->pos();
+        window->sizeAnimation()->value()     = box->size();
+    }
     // (where it's placed, not where its workspace slid off to)
     auto presentation            = window->presentation().renderPresentation();
     presentation.workspaceOffset = {};
-    const bool HIDDEN            = window->isHidden();
-    if (!HIDDEN) {
-        presentation.alphaVisible = alpha > 0.F;
-        presentation.alpha        = alpha;
-        presentation.fadeAlpha    = 1.F;
+    presentation.alphaVisible    = alpha > 0.F;
+    presentation.alpha           = alpha;
+    presentation.fadeAlpha       = 1.F;
+    const bool HIDDEN            = std::exchange(hiddenFlag(*window), false);
+    (g_pHyprRenderer.get()->*RENDER)(ctx, window, monitor, presentation, Time::steadyNow(), false, Render::RENDER_PASS_ALL, false, false);
+    hiddenFlag(*window) = HIDDEN;
+    if (box) {
+        window->positionAnimation()->value() = POS;
+        window->sizeAnimation()->value()     = SIZE;
     }
-    (g_pHyprRenderer.get()->*RENDER)(ctx, window, monitor, presentation, Time::steadyNow(), HIDDEN, Render::RENDER_PASS_ALL, false, HIDDEN);
-    A->setValueAndWarp(SAVED);
 }
 
 // Mark release binds bound to any currently held modifier (e.g. SUPER + SUPER_L)
@@ -741,7 +774,8 @@ void COverview::collectGuests() {
         m_guestColumn->self = m_guestColumn;
     }
     const auto add = [&](const PHLWINDOW& w) {
-        if (!w || !w->mapped() || !w->layoutTarget() || !onOtherWorkspace(w) || hiddenWithOwner(w) || (w->backend().isX11() && w->backend().traits().overrideRedirect) ||
+        // (a group: only the window it shows, all of them have the same place)
+        if (!w || !w->mapped() || !w->layoutTarget() || w->layoutTarget()->window() != w || !onOtherWorkspace(w) || hiddenWithOwner(w) || (w->backend().isX11() && w->backend().traits().overrideRedirect) ||
             std::ranges::any_of(m_guests, [&](const auto& g) { return windowOf(g) == w; }))
             return;
         auto data       = makeShared<SScrollingWindowData>(w->layoutTarget(), m_guestColumn);
@@ -782,7 +816,7 @@ void COverview::collectFloating() {
     if (!WS)
         return;
     for (const auto& w : Desktop::windowState()->windows()) {
-        if (!w->mapped() || !w->isFloating() || w->m_workspace != WS || (w->backend().isX11() && w->backend().traits().overrideRedirect) || !w->layoutTarget() || hiddenWithOwner(w))
+        if (!w->mapped() || !w->isFloating() || w->m_workspace != WS || (w->backend().isX11() && w->backend().traits().overrideRedirect) || !w->layoutTarget() || w->layoutTarget()->window() != w || hiddenWithOwner(w))
             continue;
         auto data       = makeShared<SScrollingWindowData>(w->layoutTarget(), m_floatingColumn);
         data->layoutBox = CBox{w->positionAnimation()->goal(), w->sizeAnimation()->goal()};
@@ -944,8 +978,12 @@ void COverview::quickSwitch(int steps) {
     else if (W->isFloating()) {
         Desktop::focusState()->fullWindowFocus(W, Desktop::FOCUS_REASON_OTHER);
         Desktop::windowState()->raise(W);
-    } else if (const auto T = W->layoutTarget())
+    } else if (const auto T = W->layoutTarget()) {
+        // (the other window of a group: that one, not the group's current one again)
+        if (T->window() != W)
+            Desktop::focusState()->fullWindowFocus(W, Desktop::FOCUS_REASON_OTHER);
         m_layout->focusTargetUpdate(T);
+    }
 }
 
 void COverview::toggle() {
@@ -1110,6 +1148,13 @@ void COverview::open() {
             }
             if (staysGlobal(sym))
                 return;
+            if (opensTaskManager(sym)) {
+                g_pEventLoopManager->doLater([this, SESSION = WP<bool>{m_session}] {
+                    if (const auto S = SESSION.lock(); S && *S)
+                        close(nullptr);
+                });
+                return;
+            }
 
             info.cancelled = true;
             m_consumedKeys.insert(ev.keycode);
@@ -1299,6 +1344,12 @@ void COverview::open() {
         m_dragging.reset();
         if (!WAS_PRESSED)
             return;
+        // Slid off the thumbnail before letting go: taken back (tiled ones are dragged instead)
+        if (PICK && (isFloating(PICK) || isGuest(PICK))) {
+            const auto SLOT = slotAt(POS);
+            if (!SLOT || SLOT->data.lock() != PICK || POS.distance(m_pressPos) > OV_PRESS_SLOP)
+                return;
+        }
         // Click on a window picks it; a click on empty space just closes.
         close(PICK);
     });
@@ -1319,6 +1370,31 @@ void COverview::open() {
             });
     });
 
+    // A window opening meanwhile gets its place among them. (A tiled one comes through the
+    // layout and only needs the mark; a floating one would lie over the thumbnails at full size.)
+    m_openListener = Event::bus()->m_events.window.open.listen([this](PHLWINDOW w) {
+        if (!m_active || !w)
+            return;
+        g_pEventLoopManager->doLater([this, REF = PHLWINDOWREF{w}, SESSION = WP<bool>{m_session}] {
+            const auto S = SESSION.lock();
+            const auto W = REF.lock();
+            if (!S || !*S || !W || !W->mapped() || std::ranges::any_of(m_marked, [&](const auto& r) { return r.lock() == W; }))
+                return;
+            const auto PARENT = m_layout->m_parent.lock();
+            const auto WS     = PARENT && PARENT->space() ? PARENT->space()->workspace() : nullptr;
+            if (!WS || W->m_workspace != WS || !W->layoutTarget() || (W->backend().isX11() && W->backend().traits().overrideRedirect))
+                return;
+            markInOverview(W, true);
+            m_marked.emplace_back(W);
+            if (W->isFloating() && W->layoutTarget()->window() == W) {
+                auto data       = makeShared<SScrollingWindowData>(W->layoutTarget(), m_floatingColumn);
+                data->layoutBox = realGoalBox(W);
+                m_floating.push_back(data);
+            }
+            apply();
+        });
+    });
+
     // Wheel: step the selection through all windows in reading order.
     m_axisListener = Event::bus()->m_events.input.mouse.axis.listen([this](IPointer::SAxisEvent ev, Event::SCallbackInfo& info) {
         if (!m_active || modalAbove())
@@ -1328,6 +1404,18 @@ void COverview::open() {
 
         if (ev.delta == 0 || m_menuOpen || m_slots.empty())
             return;
+
+        // A wheel steps per notch (120), a touchpad or a fine wheel once per some way scrolled
+        const double STEP = ev.deltaDiscrete != 0 ? 120.0 : OV_SCROLL_STEP;
+        const double BY   = ev.deltaDiscrete != 0 ? ev.deltaDiscrete : ev.delta;
+        if (ev.axis != m_scrollAxis || m_scrolled * BY < 0 || ev.timeMs - m_scrollMs > 300)
+            m_scrolled = 0;
+        m_scrollAxis = ev.axis;
+        m_scrollMs   = ev.timeMs;
+        m_scrolled += BY;
+        if (std::abs(m_scrolled) < STEP)
+            return;
+        m_scrolled = std::fmod(m_scrolled, STEP);
 
         const auto CURRENT = m_selected.lock();
         size_t     idx     = 0;
@@ -1375,6 +1463,13 @@ void COverview::open() {
 
             // Hyprland doesn't draw hidden windows; draw the minimized ones
             // into their slots ourselves (draw() dims them).
+            // (and while it zooms back, fading out where they were)
+            if (stage == RENDER_POST_WINDOWS && !m_active) {
+                for (const auto& E : m_closeEntries) {
+                    if (const auto W = E.window.lock(); W && E.wasHidden && W->isHidden() && W->mapped())
+                        renderHiddenWindow(ctx, W, MON, overlayAlpha(), E.from);
+                }
+            }
             if (stage == RENDER_POST_WINDOWS && m_active) {
                 for (const auto& SLOT : m_slots) {
                     const auto DATA   = SLOT.data.lock();
@@ -1398,6 +1493,7 @@ void COverview::stopInput() {
     m_buttonListener.reset();
     m_axisListener.reset();
     m_closeListener.reset();
+    m_openListener.reset();
 }
 
 COverview* COverview::pulled() {
@@ -2225,12 +2321,19 @@ void COverview::draw(Render::CRenderContext& ctx, eRenderStage stage) {
         if (!WINDOW || !WINDOW->mapped())
             continue;
 
-        const CBox  global     = realWindowBox(WINDOW);
+        // (closing: a minimized one fades where it was in the overview; the picked one is on its way out)
+        CBox global = realWindowBox(WINDOW);
+        if (!m_active && WINDOW->isHidden()) {
+            const auto E = std::ranges::find_if(m_closeEntries, [&](const auto& e) { return e.window.lock() == WINDOW; });
+            if (E == m_closeEntries.end())
+                continue;
+            global = E->from;
+        }
         const bool  DONT_ROUND = Fullscreen::controller()->getFullscreenModes(WINDOW).internal == Fullscreen::FSMODE_FULLSCREEN;
         const float RAW_ROUND  = WINDOW->presentation().rounding();
         const int   WIN_ROUND  = (DONT_ROUND || RAW_ROUND <= 0.F) ? 0 : (int)std::round(RAW_ROUND * SCALE);
 
-        if (WINDOW->isHidden() && m_active) {
+        if (WINDOW->isHidden()) {
             const CBox LOCAL = global.copy().translate(-MON->m_position).scale(SCALE).round();
             g_pHyprOpenGL->renderRect(ctx, LOCAL, CHyprColor{0, 0, 0, 0.55F * ALPHA}, {.round = WIN_ROUND});
         }

@@ -1306,14 +1306,18 @@ void CScrollingLayout::removeTarget(SP<Layout::ITarget> target) {
     COL->remove(target);
 
     // A window in the background closed: the focused one keeps its place.
-    const auto FOCUSED = focusedWindowData();
+    // (The focus may also be on a floating window or another screen: the view
+    // stays then too.)
+    const auto FW        = Desktop::focusState()->window();
+    const auto FOCUSED   = focusedWindowData();
+    const bool ELSEWHERE = FW && !FOCUSED && FW->layoutTarget() != target;
     const auto KEEP    = FOCUSED && !FOCUSED->minimized() ? FOCUSED->column.lock() : nullptr;
 
     // Remove empty columns, and move the view back if it was the last one or
     // left of the focused one. A column that still holds windows keeps its
     // width, so the view stays.
     if (COL->windowDatas.empty()) {
-        if (KEEP ? m_scrollingData->idx(COL) < m_scrollingData->idx(KEEP) : WAS_LAST)
+        if (KEEP ? m_scrollingData->idx(COL) < m_scrollingData->idx(KEEP) : WAS_LAST && !ELSEWHERE)
             m_scrollingData->leftOffset -= COL_W;
         m_scrollingData->remove(COL);
         // Zen goes on with the window that comes next
@@ -1335,7 +1339,7 @@ void CScrollingLayout::removeTarget(SP<Layout::ITarget> target) {
     // animation started here isn't restarted.
     if (KEEP)
         m_scrollingData->centerOrFitCol(KEEP);
-    else if (nextFocus) {
+    else if (nextFocus && !ELSEWHERE) {
         auto NDATA = dataFor(nextFocus);
         if (NDATA) {
             if (auto ncol = NDATA->column.lock())
@@ -1373,7 +1377,14 @@ void CScrollingLayout::resizeTarget(const Vector2D& delta, SP<Layout::ITarget> t
 
     // This column grows by `grow`, the one across the divider shrinks by as much: when either is
     // at its limit the divider stops, instead of one of them going on alone.
+    // (a column alone on the screen has the whole width whatever its own: a change nobody can
+    // see would show up once another one joins it)
+    const bool ALONE = CURR_COLUMN->pinned == PIN_NONE &&
+        ((m_zenMode && m_zenColumn == CURR_COLUMN) ||
+         (m_scrollingData->shownColumns() == 1 && (g_config.fullscreen_on_one_column->value() || g_config.stretch_to_fill->value())));
     const auto resizeWith = [&](const SP<SColumnData>& other, float grow) {
+        if (ALONE)
+            return;
         float lo = MIN_COLUMN_WIDTH - CURR_COLUMN->columnWidth, hi = MAX_COLUMN_WIDTH - CURR_COLUMN->columnWidth;
         if (other) {
             lo = std::max(lo, other->columnWidth - MAX_COLUMN_WIDTH);
@@ -2280,6 +2291,8 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
         // "overview switch [prev]": Alt+Tab (closes on releasing Alt).
         if (ARGS[1] == "switch")
             m_overview->switchWindows(ARGS[2] == "prev");
+        else if (ARGS[1] == "close") // (nothing when it isn't open, or closing already)
+            m_overview->close(nullptr);
         else if (ARGS[1] == "pull" || ARGS[1] == "release") {
             // "overview pull begin", then "overview pull PX" (or "share S") as the finger
             // moves, and "overview release VELOCITY" (px per ms, up positive)
