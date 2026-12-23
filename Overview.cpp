@@ -46,6 +46,29 @@
 #include <hyprland/src/state/WorkspaceState.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <xkbcommon/xkbcommon.h>
+#include <hyprland/src/desktop/view/LayerSurface.hpp>
+#include <hyprland/protocols/wlr-layer-shell-unstable-v1.hpp>
+#include <xkbcommon/xkbcommon-keysyms.h>
+
+// Something modal above everything (the screenshot tool): a mapped surface on the overlay layer that
+// owns the keyboard. All input is its own then, or it could be neither used nor closed.
+static bool modalAbove() {
+    return std::ranges::any_of(g_pInputManager->m_exclusiveKeyboardLSes, [](const auto& ref) {
+        const auto LS = ref.lock();
+        return LS && LS->mapped() && LS->m_layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
+    });
+}
+
+// Keys that mean the same with the overview open: volume, brightness, media (not the launch keys),
+// Print, and SUPER + S with whatever else is held (a screenshot of an area)
+static bool staysGlobal(xkb_keysym_t sym) {
+    if (sym == XKB_KEY_Print)
+        return true;
+    if (sym >= 0x10080000 && sym <= 0x1008FFFF)
+        return sym < XKB_KEY_XF86Launch0 || sym > XKB_KEY_XF86LaunchF;
+    const auto KB = g_pSeatManager->m_keyboard.lock();
+    return sym == XKB_KEY_s && KB && (KB->getModifiers() & Input::HL_MODIFIER_META);
+}
 
 using namespace Render::GL;
 
@@ -1044,6 +1067,8 @@ void COverview::open() {
                     m_keyListener.reset();
                 return;
             }
+            if (modalAbove())
+                return;
 
             // Resolve the keysym through the active keyboard's keymap (like
             // Hyprland's own binds), so remaps such as caps:escape work. The bus
@@ -1079,6 +1104,8 @@ void COverview::open() {
                 case XKB_KEY_ISO_Level3_Shift: return; // modifiers pass through
                 default: break;
             }
+            if (staysGlobal(sym))
+                return;
 
             info.cancelled = true;
             m_consumedKeys.insert(ev.keycode);
@@ -1150,7 +1177,7 @@ void COverview::open() {
     // event keeps focus-follows-mouse and client hover out of it; the cursor
     // still moves.
     m_moveListener = Event::bus()->m_events.input.mouse.move.listen([this](Vector2D pos, Event::SCallbackInfo& info) {
-        if (!m_active)
+        if (!m_active || modalAbove())
             return;
         info.cancelled = true;
 
@@ -1199,7 +1226,7 @@ void COverview::open() {
     });
 
     m_buttonListener = Event::bus()->m_events.input.mouse.button.listen([this](IPointer::SButtonEvent ev, Event::SCallbackInfo& info) {
-        if (!m_active)
+        if (!m_active || modalAbove())
             return;
         info.cancelled = true;
         suppressHeldReleaseBinds();
@@ -1290,7 +1317,7 @@ void COverview::open() {
 
     // Wheel: step the selection through all windows in reading order.
     m_axisListener = Event::bus()->m_events.input.mouse.axis.listen([this](IPointer::SAxisEvent ev, Event::SCallbackInfo& info) {
-        if (!m_active)
+        if (!m_active || modalAbove())
             return;
         info.cancelled = true;
         suppressHeldReleaseBinds();
