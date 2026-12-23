@@ -32,6 +32,7 @@
 #include <hyprland/src/layout/space/Space.hpp>
 #include <hyprland/src/layout/target/Target.hpp>
 #include <hyprland/src/managers/fullscreen/FullscreenController.hpp>
+#include <hyprland/src/managers/SessionLockManager.hpp>
 #include <hyprland/src/managers/input/InputManager.hpp>
 #include <hyprland/src/output/Monitor.hpp>
 #include <hyprland/src/render/OpenGL.hpp>
@@ -51,8 +52,11 @@
 #include <xkbcommon/xkbcommon-keysyms.h>
 
 // Something modal above everything (the screenshot tool): a mapped surface on the overlay layer that
-// owns the keyboard. All input is its own then, or it could be neither used nor closed.
+// owns the keyboard. All input is its own then, or it could be neither used nor closed. The lock
+// screen the same: a password must never be typed into the overview.
 static bool modalAbove() {
+    if (g_pSessionLockManager->isSessionLocked())
+        return true;
     return std::ranges::any_of(g_pInputManager->m_exclusiveKeyboardLSes, [](const auto& ref) {
         const auto LS = ref.lock();
         return LS && LS->mapped() && LS->m_layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
@@ -600,8 +604,8 @@ void COverview::finishClosing() {
     const auto PARENT = m_layout->m_parent.lock();
     if (const auto WS = PARENT && PARENT->space() ? PARENT->space()->workspace() : nullptr)
         WS->updateWindows();
-    if (!m_active && overlayAlpha() <= 0.F)
-        cleanupOverlay();
+    // (the overlay's own state goes with the next frame, in the render hook: this runs inside
+    // m_progress's end callback, which must not lose m_progress meanwhile)
     damage();
 }
 
@@ -966,7 +970,7 @@ void COverview::select(const SP<SScrollingWindowData>& data) {
 
 void COverview::open() {
     suppressHeldReleaseBinds();
-    if (m_active)
+    if (m_active || g_pSessionLockManager->isSessionLocked())
         return;
 
     const auto PARENT = m_layout->m_parent.lock();
@@ -1405,8 +1409,11 @@ void COverview::pullBegin() {
         return;
     m_pull    = 0.0;
     m_pullPx  = 0.0;
-    m_pulling = true; // (open() then holds the zoom at m_pull)
+    // (taken before m_pulling changes what overlayAlpha() means: still fading out, it goes on from there)
+    const float ALPHA = m_overlay ? overlayAlpha() : 0.F;
+    m_pulling         = true; // (open() then holds the zoom at m_pull)
     open();
+    m_fadeFrom = ALPHA;
     if (!m_active) {
         m_pulling = false; // nothing to show here
         return;
