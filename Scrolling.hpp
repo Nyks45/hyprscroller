@@ -95,6 +95,8 @@ struct SScrollingLayoutData {
         float                        leftOffset                  = 0;
         // Minimized windows at the last recalculate (to re-fit when it changes).
         size_t                       minimizedCount              = 0;
+        // Usable size at the last recalculate (to keep the scroll place when it changes).
+        Vector2D                     lastArea;
 
     SP<SColumnData>              add();
     SP<SColumnData>              add(int after);

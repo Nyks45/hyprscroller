@@ -717,11 +717,33 @@ void SScrollingLayoutData::recalculate(bool forceInstant) {
     // of pushing column boxes onto the targets.
     if (const auto WS = parent->space()->workspace(); WS && Fullscreen::controller()->hasFullscreen(WS, true)) {
         layout->m_defaultFullscreenHandler->syncTargetSizeAndPosition();
+        // The overview over it still closes the gap of a window that went
+        if (layout->m_overview && layout->m_overview->active())
+            layout->m_overview->apply(forceInstant);
         return;
     }
 
     const CBox   USABLE    = layout->usableArea();
+    // No monitor for a moment (one was unplugged): everything would get an empty box
+    if (USABLE.w <= 0 || USABLE.h <= 0)
+        return;
     const auto   WORKAREA  = parent->space()->workArea();
+
+    // Another size (scale, rotation, another monitor): the scroll positions are
+    // in pixels of the old one. Same place in the new one, then the focused
+    // column in view.
+    if (lastArea != USABLE.size()) {
+        if (lastArea.x > 0 && lastArea.y > 0) {
+            leftOffset *= USABLE.w / lastArea.x;
+            for (const auto& COL : columns)
+                COL->topOffset *= USABLE.h / lastArea.y;
+            if (const auto FOCUSED = layout->focusedWindowData(); FOCUSED && FOCUSED->column.lock() && !FOCUSED->minimized())
+                centerOrFitCol(FOCUSED->column.lock());
+            else if (layout->effectiveFitMethod() == 1)
+                leftOffset = std::clamp((double)leftOffset, 0.0, std::max(0.0, maxWidth() - scrollWidth()));
+        }
+        lastArea = USABLE.size();
+    }
 
     // A window was minimized or restored: the strip changed width under the
     // camera. Keep the focused column in view, or with nothing focused (the
@@ -856,7 +878,7 @@ double SScrollingLayoutData::pinnedWidthLeft() {
     const double COLLAPSED_PX = g_config.collapsed_width->value();
     double       w            = 0;
     for (const auto& COL : columns) {
-        if (COL->pinned == PIN_LEFT)
+        if (COL->pinned == PIN_LEFT && !COL->minimized())
             w += COL->collapsed ? COLLAPSED_PX : USABLE.w * COL->columnWidth;
     }
     return w;
@@ -867,7 +889,7 @@ double SScrollingLayoutData::pinnedWidthRight() {
     const double COLLAPSED_PX = g_config.collapsed_width->value();
     double       w            = 0;
     for (const auto& COL : columns) {
-        if (COL->pinned == PIN_RIGHT)
+        if (COL->pinned == PIN_RIGHT && !COL->minimized())
             w += COL->collapsed ? COLLAPSED_PX : USABLE.w * COL->columnWidth;
     }
     return w;
@@ -1283,13 +1305,26 @@ void CScrollingLayout::removeTarget(SP<Layout::ITarget> target) {
 
     COL->remove(target);
 
-    // Remove empty columns, and move the view back if it was the last one.
-    // A column that still holds windows keeps its width, so the view stays.
+    // A window in the background closed: the focused one keeps its place.
+    const auto FOCUSED = focusedWindowData();
+    const auto KEEP    = FOCUSED && !FOCUSED->minimized() ? FOCUSED->column.lock() : nullptr;
+
+    // Remove empty columns, and move the view back if it was the last one or
+    // left of the focused one. A column that still holds windows keeps its
+    // width, so the view stays.
     if (COL->windowDatas.empty()) {
-        if (WAS_LAST)
+        if (KEEP ? m_scrollingData->idx(COL) < m_scrollingData->idx(KEEP) : WAS_LAST)
             m_scrollingData->leftOffset -= COL_W;
         m_scrollingData->remove(COL);
+        // Zen goes on with the window that comes next
+        if (m_zenMode && m_zenColumn == COL) {
+            const auto NEXT = KEEP ? FOCUSED : dataFor(nextFocus);
+            m_zenColumn     = NEXT ? NEXT->column.lock() : nullptr;
+        }
     }
+
+    if (usableArea().w <= 0)
+        return; // no monitor right now: nothing to fit to
 
     // clamp before recalculate so windows don't get positioned with stale offset
     m_scrollingData->leftOffset =
@@ -1298,7 +1333,9 @@ void CScrollingLayout::removeTarget(SP<Layout::ITarget> target) {
     // Pre-scroll to the next focus so the focus callback computes the same
     // leftOffset: its recalculate then sets identical goals and the
     // animation started here isn't restarted.
-    if (nextFocus) {
+    if (KEEP)
+        m_scrollingData->centerOrFitCol(KEEP);
+    else if (nextFocus) {
         auto NDATA = dataFor(nextFocus);
         if (NDATA) {
             if (auto ncol = NDATA->column.lock())
@@ -1348,31 +1385,31 @@ void CScrollingLayout::resizeTarget(const Vector2D& delta, SP<Layout::ITarget> t
             other->columnWidth -= grow;
     };
 
-    switch (corner) {
-        // An edge shared with a neighbouring column moves the divider between
-        // them; an outer edge (first/last column) resizes the column alone.
-        case Layout::CORNER_BOTTOMLEFT:
-        case Layout::CORNER_TOPLEFT: {
-            resizeWith(PREV_COLUMN, -(float)DELTA_AS_PERC.x);
-            break;
-        }
-        case Layout::CORNER_BOTTOMRIGHT:
-        case Layout::CORNER_TOPRIGHT: {
-            resizeWith(NEXT_COLUMN, (float)DELTA_AS_PERC.x);
-            break;
-        }
-
-        default: break;
-    }
+    // An edge shared with a neighbouring column moves the divider between
+    // them; an outer edge (first/last column) resizes the column alone. A
+    // plain top or bottom edge leaves the width as it is. The keyboard has no
+    // edge: the right one, or in the last column the left one, but "wider"
+    // stays wider.
+    const bool KEYBOARD = corner == Layout::CORNER_NONE;
+    if (KEYBOARD)
+        resizeWith(NEXT_COLUMN ? NEXT_COLUMN : PREV_COLUMN, (float)DELTA_AS_PERC.x);
+    else if (Layout::edgeLeft(corner))
+        resizeWith(PREV_COLUMN, -(float)DELTA_AS_PERC.x);
+    else if (Layout::edgeRight(corner))
+        resizeWith(NEXT_COLUMN, (float)DELTA_AS_PERC.x);
 
     Vector2D modDelta = delta;
 
     // column_scroll: only this window's height changes (dragging a top edge
     // up or a bottom edge down makes it taller); the column scrolls instead.
     if (g_config.column_scroll->value()) {
-        const bool TOP_EDGE = corner == Layout::CORNER_TOPLEFT || corner == Layout::CORNER_TOPRIGHT;
-        DATA->windowSize    = std::clamp(DATA->windowSize + (float)((TOP_EDGE ? -delta.y : delta.y) / USABLE.h), MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
-        m_scrollingData->fitRow(CURR_COLUMN, DATA);
+        // (a window alone in its column is stretched to the full height: a
+        // change nobody can see would show up once another one joins it)
+        const bool SHARED = std::ranges::count_if(CURR_COLUMN->windowDatas, [](const auto& wd) { return !wd->minimized(); }) > 1;
+        if (SHARED && (KEYBOARD || Layout::edgeTop(corner) || Layout::edgeBottom(corner))) {
+            DATA->windowSize = std::clamp(DATA->windowSize + (float)((Layout::edgeTop(corner) ? -delta.y : delta.y) / USABLE.h), MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
+            m_scrollingData->fitRow(CURR_COLUMN, DATA);
+        }
     } else if (DATA->column.lock()->windowDatas.size() > 1) {
         const auto CURR_WD = DATA;
         const auto NEXT_WD = DATA->column.lock()->next(DATA);
@@ -1389,6 +1426,7 @@ void CScrollingLayout::resizeTarget(const Vector2D& delta, SP<Layout::ITarget> t
         }
 
         switch (effectiveCorner) {
+            case Layout::CORNER_BOTTOM:
             case Layout::CORNER_BOTTOMLEFT:
             case Layout::CORNER_BOTTOMRIGHT: {
                 if (!NEXT_WD)
@@ -1403,6 +1441,7 @@ void CScrollingLayout::resizeTarget(const Vector2D& delta, SP<Layout::ITarget> t
                 CURR_WD->windowSize = std::clamp(CURR_WD->windowSize + adjust, MIN_ROW_HEIGHT, MAX_ROW_HEIGHT);
                 break;
             }
+            case Layout::CORNER_TOP:
             case Layout::CORNER_TOPLEFT:
             case Layout::CORNER_TOPRIGHT: {
                 if (!PREV_WD)
@@ -1421,6 +1460,9 @@ void CScrollingLayout::resizeTarget(const Vector2D& delta, SP<Layout::ITarget> t
             default: break;
         }
     }
+
+    if (KEYBOARD)
+        m_scrollingData->centerOrFitCol(CURR_COLUMN);
 
     // Follow the pointer instantly during an interactive (mouse) resize;
     // keyboard resizes animate like everything else instead of snapping
@@ -2331,10 +2373,16 @@ void CScrollingLayout::swapTargets(SP<Layout::ITarget> a, SP<Layout::ITarget> b)
     auto DATA1 = dataFor(a);
     auto DATA2 = dataFor(b);
 
-    if (!DATA1 || !DATA2)
+    // One of them may not be ours: a new group's target taking its window's
+    // place (and the other way round), a floating window, one on another
+    // workspace. Its space then sets its own side.
+    if (!DATA1 && !DATA2)
         return;
 
-    std::swap(DATA1->target, DATA2->target);
+    if (DATA1)
+        DATA1->target = b;
+    if (DATA2)
+        DATA2->target = a;
 
     m_scrollingData->recalculate();
 }
@@ -2434,6 +2482,10 @@ void CScrollingLayout::moveTargetTo(SP<Layout::ITarget> t, Math::eDirection dir,
         COL->up(DATA);
     else if (dir == Math::DIRECTION_DOWN)
         COL->down(DATA);
+
+    // Zen shows the window's new column (its old one may be gone)
+    if (m_zenMode && m_zenColumn == COL && !silent)
+        m_zenColumn = DATA->column.lock();
 
     m_scrollingData->recalculate();
 
