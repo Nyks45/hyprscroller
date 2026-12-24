@@ -63,12 +63,19 @@ class COverview {
     void              pullTo(double px);
     void              pullToShare(double share);
     void              pullEnd(double velocity);
+    // Begun in the open overview the fingers take it back in: the same by the share of the way
+    // from where they began (0 .. 1), and by px of it
+    void              pullAlong(double share);
+    void              pullBack(double px);
+    void              pullEndAlong(double shareVelocity);
     static COverview* pulled();
     // (Re)target every window to its overview slot. recalculate() calls this
     // while the overview is open, so windows opening/closing stay in place.
     void apply(bool instant = false);
     // Called from the render pass element.
     void draw(Render::CRenderContext& ctx, eRenderStage stage);
+    // The whole screen has to be drawn, not only what changed
+    bool needsFullFrame() const;
 
   private:
     struct SSlot {
@@ -99,6 +106,7 @@ class COverview {
     float                                                  m_fadeFrom = 0.F; // the backdrop's alpha when the fade (in or out) began
 
     bool                                                   m_pulling    = false;
+    bool                                                   m_pullBack   = false; // begun in the open overview
     bool                                                   m_settling   = false; // let go past the end: glides back to it
     double                                                 m_pull       = 0.0;   // 0 .. 1, a little more when pulled on
     double                                                 m_pullPx     = 0.0;
@@ -158,8 +166,25 @@ class COverview {
     std::vector<CBox>                                      m_menuItemBoxes; // global logical, parallel to m_menuItems
     CBox                                                   m_menuBox;
     int                                                    m_menuHover = -1;
+    double                                                 m_menuRow   = 30.0; // higher under a finger
 
-    std::unordered_map<std::string, SP<Render::ITexture>>  m_textCache;
+    // Used by finger: every thumbnail shows its close button, there is no hover to choose one;
+    // one swiped up closes its window.
+    bool                                                   m_byFinger   = false;
+    bool                                                   m_swipe      = false;
+    double                                                 m_swipeSpeed = 0.0; // px per ms, up positive
+    double                                                 m_swipeY     = 0.0;
+    std::chrono::steady_clock::time_point                  m_swipeAt;
+    SP<CEventLoopTimer>                                    m_swipeBack; // the window asks something first: back into its place
+    void                                                   swipeEnd(const Vector2D& pos);
+    bool                                                   moving() const; // something in the overlay animates
+
+    // (kept between openings; what an opening didn't use goes when it ends)
+    struct SText {
+        SP<Render::ITexture> tex;
+        bool                 used = true;
+    };
+    std::unordered_map<std::string, SText>                 m_textCache;
     SP<Render::ITexture>                                   m_closeIconTex;
     int                                                    m_closeIconPx = 0;
 

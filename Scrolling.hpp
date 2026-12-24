@@ -127,6 +127,10 @@ struct SScrollingLayoutData {
     SP<SColumnData>              next(SP<SColumnData> c);
     SP<SColumnData>              prev(SP<SColumnData> c);
     SP<SColumnData>              atCenter();
+    // The camera places where a column rests: what a scroll by finger ends at
+    std::vector<double>          restingOffsets();
+    // Wholly shown with the camera at `offset`
+    bool                         fitsAt(const SP<SColumnData>& c, double offset);
 
     bool                         visible(SP<SColumnData> c);
     bool                         centerCol(SP<SColumnData> c);
@@ -178,9 +182,18 @@ class CScrollingLayout : public Layout::ITiledAlgorithm {
     // Window being removed and the neighbour chosen to take focus; Hyprland
     // asks getNextCandidate() only after removeTarget().
     WP<Layout::ITarget>      m_removedTarget;
+    // Where windows were before they were floated
+    struct SFloated {
+        PHLWINDOWREF    window;
+        WP<SColumnData> column, left, right;
+    };
+    std::vector<SFloated> m_floated;
+    std::optional<int>    placeBeforeFloating(const SP<Layout::ITarget>& target);
     WP<Layout::ITarget>      m_removedNext;
     // Set around focus changes that must not scroll the view (pixel move).
     bool                     m_suppressFollow = false;
+    // "scroll begin": where the camera was when the fingers came down
+    std::optional<double>    m_scrollFrom;
     int                      m_fitMethodOverride = -1;
 
     struct {

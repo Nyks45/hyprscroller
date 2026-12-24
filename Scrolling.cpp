@@ -48,6 +48,8 @@ using namespace Hyprutils::String;
 using namespace Hyprutils::Utils;
 
 constexpr float MIN_COLUMN_WIDTH = 0.05F;
+// The strip under the fingers: past its ends it follows this much, and let go it glides on for as long
+constexpr double SCROLL_PAST = 0.3, SCROLL_GLIDE_MS = 180.0;
 constexpr float MAX_COLUMN_WIDTH = 1.F;
 constexpr float MIN_ROW_HEIGHT   = 0.1F;
 constexpr float MAX_ROW_HEIGHT   = 1.F;
@@ -684,6 +686,37 @@ bool SScrollingLayoutData::centerOrFitCol(SP<SColumnData> c) {
     return COL_MOVE || ROW_MOVE;
 }
 
+std::vector<double> SScrollingLayoutData::restingOffsets() {
+    const double        USABLE_W = layout->usableArea().w, SCROLL_W = scrollWidth(), MAX_W = maxWidth(), PEEK = peekWidth(USABLE_W);
+    const int           METHOD = layout->effectiveFitMethod();
+    std::vector<double> out;
+    for (const auto& COL : columns) {
+        const auto LEFT = scrollLeft(COL);
+        if (!LEFT || COL->minimized())
+            continue;
+        const double W = colWidth(COL, USABLE_W), LAST = std::max(0.0, MAX_W - SCROLL_W);
+        if (METHOD != 1) {
+            const double MID = *LEFT - (SCROLL_W - W) / 2.0;
+            out.push_back(METHOD == 2 ? std::clamp(MID, 0.0, LAST) : MID);
+            continue;
+        }
+        // At the left edge, or at the right one, with a strip of what lies beyond
+        out.push_back(std::clamp(*LEFT - (*LEFT > 0.5 ? PEEK : 0.0), 0.0, LAST));
+        out.push_back(std::clamp(*LEFT + W + (*LEFT + W < MAX_W - 0.5 ? PEEK : 0.0) - SCROLL_W, 0.0, LAST));
+    }
+    return out;
+}
+
+bool SScrollingLayoutData::fitsAt(const SP<SColumnData>& c, double offset) {
+    const auto LEFT = scrollLeft(c);
+    if (!LEFT)
+        return c && c->pinned != PIN_NONE;
+    const double USABLE_W = layout->usableArea().w, W = colWidth(c, USABLE_W);
+    if (layout->effectiveFitMethod() == 0)
+        return std::abs(*LEFT - (scrollWidth() - W) / 2.0 - offset) < 1.0;
+    return offset <= *LEFT + 1.0 && *LEFT + W <= offset + scrollWidth() + 1.0;
+}
+
 SP<SColumnData> SScrollingLayoutData::atCenter() {
     double       currentLeft = 0;
     const double USABLE_W    = layout->usableArea().w;
@@ -1159,6 +1192,11 @@ void CScrollingLayout::newTarget(SP<Layout::ITarget> target) {
         col = droppingColumn;
         col->add(target, (int)col->idx(droppingOn));
         col->lastFocusedWindow = dataFor(target);
+    } else if (const auto WAS = placeBeforeFloating(target); WAS) {
+        // Tiled again: back beside its old neighbour, not at the far end
+        col = m_scrollingData->add(*WAS);
+        col->add(target);
+        col->columnWidth = autoWidthForTarget(target);
     } else {
         const auto idx = droppingColumn ? m_scrollingData->idx(droppingColumn) : -1;
         col            = idx == -1 ? m_scrollingData->add() : m_scrollingData->add(idx);
@@ -1298,6 +1336,12 @@ void CScrollingLayout::removeTarget(SP<Layout::ITarget> target) {
     auto nextFocus  = getNextCandidate(target);
     m_removedTarget = target;
     m_removedNext   = nextFocus;
+
+    // Floated: remember where it was, for when it's tiled again
+    if (const auto W = target->window(); W && W->mapped()) {
+        std::erase_if(m_floated, [&](const auto& f) { return !f.window || f.window == W; });
+        m_floated.push_back({.window = W, .column = COL->windowDatas.size() > 1 ? COL : nullptr, .left = m_scrollingData->prev(COL), .right = m_scrollingData->next(COL)});
+    }
 
     // Measure before removal: colWidth depends on the column count.
     const bool   WAS_LAST = !m_scrollingData->next(COL);
@@ -1556,6 +1600,25 @@ void CScrollingLayout::focusTargetUpdate(SP<Layout::ITarget> target) {
     pushFocusHistory(target);
 }
 
+// After which column it goes (-1: before all of them); nothing: no old place known
+std::optional<int> CScrollingLayout::placeBeforeFloating(const SP<Layout::ITarget>& target) {
+    const auto W  = target ? target->window() : nullptr;
+    const auto IT = std::ranges::find_if(m_floated, [&](const auto& f) { return W && f.window == W; });
+    if (IT == m_floated.end())
+        return std::nullopt;
+    const auto F = *IT;
+    m_floated.erase(IT);
+    if (W != Desktop::focusState()->window())
+        return std::nullopt;
+    for (const auto& c : {F.column, F.left}) {
+        if (const auto C = c.lock(); C && m_scrollingData->idx(C) >= 0)
+            return (int)m_scrollingData->idx(C);
+    }
+    if (const auto C = F.right.lock(); C && m_scrollingData->idx(C) >= 0)
+        return (int)m_scrollingData->idx(C) - 1;
+    return std::nullopt;
+}
+
 SP<SScrollingWindowData> CScrollingLayout::findBestNeighbor(SP<SScrollingWindowData> pCurrent, SP<SColumnData> pTargetCol) {
     if (!pCurrent || !pTargetCol || pTargetCol->windowDatas.empty())
         return nullptr;
@@ -1585,6 +1648,9 @@ SP<SScrollingWindowData> CScrollingLayout::findBestNeighbor(SP<SScrollingWindowD
         auto topmost = std::ranges::min_element(overlappingWindows, std::less<>{}, [](const SP<SScrollingWindowData>& w) { return w->layoutBox.y; });
         return *topmost;
     }
+    // (zen: the other columns are parked far away, nothing overlaps)
+    if (const auto LAST = pTargetCol->lastFocusedWindow.lock(); LAST && !LAST->minimized() && std::ranges::contains(pTargetCol->windowDatas, LAST))
+        return LAST;
     return pTargetCol->firstShown();
 }
 
@@ -2285,6 +2351,80 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
             break;
         }
         m_focusHistoryNavigating = false;
+    } else if (ARGS[0] == "scroll") {
+        // "scroll begin", "scroll along PX" as the fingers move (right positive, from where they
+        // began), "scroll release VELOCITY" (px per ms): the strip under the fingers. "begin" fails
+        // where there is nothing to scroll.
+        const auto  NUM = [](const std::string& s) { return std::strtod(s.c_str(), nullptr); };
+        const auto  WS  = m_parent.lock() && m_parent->space() ? m_parent->space()->workspace() : nullptr;
+        const bool  CAN = !m_zenMode && !(m_overview && m_overview->active()) && WS && !Fullscreen::controller()->hasFullscreen(WS, true) &&
+            m_scrollingData->maxWidth() > m_scrollingData->scrollWidth() + 0.5;
+        if (ARGS[1] == "begin") {
+            m_scrollFrom.reset();
+            if (!CAN)
+                return std::unexpected(Config::SConfigError{"nothing to scroll", Config::eConfigErrorLevel::SILENT, Config::eConfigErrorCode::UNAVAILABLE});
+            m_scrollFrom = m_scrollingData->leftOffset;
+            return {};
+        }
+        if (!m_scrollFrom)
+            return {};
+        const auto RESTS = CAN ? m_scrollingData->restingOffsets() : std::vector<double>{};
+        if (RESTS.empty()) { // (a window closed or went fullscreen meanwhile)
+            m_scrollFrom.reset();
+            if (const auto F = focusedWindowData(); F && !F->minimized())
+                m_scrollingData->centerOrFitCol(F->column.lock());
+            m_scrollingData->recalculate();
+            return {};
+        }
+        const auto [LO, HI] = std::ranges::minmax(RESTS);
+        if (ARGS[1] == "along") {
+            const double WANT = *m_scrollFrom - NUM(ARGS[2]);
+            // (past the ends it gives way a little)
+            m_scrollingData->leftOffset = WANT < LO ? LO - (LO - WANT) * SCROLL_PAST : WANT > HI ? HI + (WANT - HI) * SCROLL_PAST : WANT;
+            m_scrollingData->recalculate(true);
+            return {};
+        }
+        if (ARGS[1] != "release")
+            return {};
+        m_scrollFrom.reset();
+        const double NOW  = m_scrollingData->leftOffset, GO = NOW - NUM(ARGS[2]) * SCROLL_GLIDE_MS;
+        const double REST = *std::ranges::min_element(RESTS, {}, [&](double r) { return std::abs(r - GO); });
+        m_scrollingData->leftOffset = REST;
+        // The focus stays where it is if that is still wholly shown; else the nearest that is
+        const auto FOCUSED = focusedWindowData();
+        const auto COL     = FOCUSED ? FOCUSED->column.lock() : nullptr;
+        auto       to      = COL && m_scrollingData->fitsAt(COL, REST) ? COL : nullptr;
+        if (!to) {
+            const auto   FROM = COL ? m_scrollingData->scrollLeft(COL) : std::nullopt;
+            const double AT   = FROM.value_or(REST);
+            double       best = 0;
+            for (const auto& c : m_scrollingData->columns) {
+                const auto LEFT = m_scrollingData->scrollLeft(c);
+                if (!LEFT || c->minimized() || c->collapsed || !m_scrollingData->fitsAt(c, REST))
+                    continue;
+                if (const double D = std::abs(*LEFT - AT); !to || D < best) {
+                    to   = c;
+                    best = D;
+                }
+            }
+        }
+        if (!to) // (wider than the screen)
+            to = m_scrollingData->atCenter();
+        m_scrollingData->recalculate();
+        if (!to || to->minimized())
+            return {};
+        auto target = to == COL ? FOCUSED->target.lock() : nullptr;
+        if (!target) {
+            const auto LAST = to->lastFocusedWindow.lock();
+            const auto D    = LAST && !LAST->minimized() ? LAST : to->firstShown();
+            target          = D ? D->target.lock() : nullptr;
+            m_suppressFollow = true;
+            CScopeGuard restore([this] { m_suppressFollow = false; });
+            focusTargetUpdate(target);
+        }
+        // (else what comes to lie under the pointer would take the focus)
+        if (const auto W = target ? target->window() : nullptr; W && !W->layoutTarget()->position().containsPoint(g_pInputManager->getMouseCoordsInternal()))
+            Pointer::mgr()->warpTo(target->position().middle());
     } else if (ARGS[0] == "overview_confirm") {
         m_overview->confirm();
     } else if (ARGS[0] == "overview") {
@@ -2304,8 +2444,16 @@ Config::ErrorResult CScrollingLayout::layoutMsg(const std::string_view& sv) {
             const auto NUM    = [](const std::string& s) { return std::strtod(s.c_str(), nullptr); };
             if (!PULLED)
                 return {};
-            if (ARGS[1] == "release")
+            // "along S" (and "release along V"): the share of the way, whichever way it goes;
+            // "back PX": back in, from the open overview
+            if (ARGS[1] == "release" && ARGS[2] == "along")
+                PULLED->pullEndAlong(NUM(ARGS[3]));
+            else if (ARGS[1] == "release")
                 PULLED->pullEnd(NUM(ARGS[2]));
+            else if (ARGS[2] == "along")
+                PULLED->pullAlong(NUM(ARGS[3]));
+            else if (ARGS[2] == "back")
+                PULLED->pullBack(NUM(ARGS[3]));
             else if (ARGS[2] == "share")
                 PULLED->pullToShare(NUM(ARGS[3]));
             else
@@ -2469,6 +2617,8 @@ void CScrollingLayout::moveTargetTo(SP<Layout::ITarget> t, Math::eDirection dir,
                 PREVCOL->add(DATA, PREVCOL->idxForHeight(MID_Y));
             else
                 PREVCOL->add(DATA);
+            if (PREVCOL->collapsed) // (a 30 px strip: nothing to be seen of the window there)
+                PREVCOL->setCollapsed(false);
             m_scrollingData->centerOrFitCol(PREVCOL);
         }
     } else if (dir == Math::DIRECTION_RIGHT) {
@@ -2488,6 +2638,8 @@ void CScrollingLayout::moveTargetTo(SP<Layout::ITarget> t, Math::eDirection dir,
                 NEXTCOL->add(DATA, NEXTCOL->idxForHeight(MID_Y));
             else
                 NEXTCOL->add(DATA);
+            if (NEXTCOL->collapsed)
+                NEXTCOL->setCollapsed(false);
             m_scrollingData->centerOrFitCol(NEXTCOL);
         }
 

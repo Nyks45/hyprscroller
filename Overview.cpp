@@ -74,7 +74,9 @@ static bool staysGlobal(xkb_keysym_t sym) {
         return sym < XKB_KEY_XF86Launch0 || sym > XKB_KEY_XF86LaunchF;
     // SUPER + L too: it must always lock
     const auto KB = g_pSeatManager->m_keyboard.lock();
-    return (sym == XKB_KEY_s || sym == XKB_KEY_l) && KB && (KB->getModifiers() & Input::HL_MODIFIER_META);
+    // and SUPER + number / Page Up / Page Down: to another workspace (the overview closes by itself)
+    const bool TOWS = (sym >= XKB_KEY_0 && sym <= XKB_KEY_9) || sym == XKB_KEY_Page_Up || sym == XKB_KEY_Page_Down;
+    return (sym == XKB_KEY_s || sym == XKB_KEY_l || TOWS) && KB && (KB->getModifiers() & Input::HL_MODIFIER_META);
 }
 
 // CTRL + ALT + Delete, CTRL + SHIFT + Escape: the task manager, not "close this window" or "back"
@@ -109,13 +111,39 @@ constexpr double OV_PULL_MIN      = 160.0;
 constexpr double OV_PULL_GLIDE_MS = 160.0;
 constexpr double OV_PULL_FLICK    = 0.35;
 
+// Swiped up: this much of a thumbnail's height, or this fast (px per ms), closes the window
+constexpr double OV_SWIPE_SHARE = 0.35;
+constexpr double OV_SWIPE_FLICK = 0.6;
+
+// The screen was touched last: the "mouse" comes from hyprflow's fingers
+static std::chrono::steady_clock::time_point g_lastTouch;
+static int                                   g_fingersDown = 0;
+static bool                                  byFinger() {
+    return g_fingersDown > 0 || std::chrono::steady_clock::now() - g_lastTouch < std::chrono::milliseconds(600);
+}
+static void watchFingers() {
+    static const auto DOWN = Event::bus()->m_events.input.touch.down.listen([](ITouch::SDownEvent, Event::SCallbackInfo&) {
+        g_fingersDown = std::min(g_fingersDown + 1, 10);
+        g_lastTouch   = std::chrono::steady_clock::now();
+    });
+    static const auto UP = Event::bus()->m_events.input.touch.up.listen([](ITouch::SUpEvent, Event::SCallbackInfo&) {
+        g_fingersDown = std::max(g_fingersDown - 1, 0);
+        g_lastTouch   = std::chrono::steady_clock::now();
+    });
+    static const auto CANCEL = Event::bus()->m_events.input.touch.cancel.listen([](ITouch::SCancelEvent, Event::SCallbackInfo&) {
+        g_fingersDown = 0;
+        g_lastTouch   = std::chrono::steady_clock::now();
+    });
+}
+
 // The overview under a finger, if any
 static COverview* g_pulled = nullptr;
 
 // Right-click menu, logical px.
 constexpr double MENU_WIDTH    = 250.0;
-constexpr double MENU_ITEM_H   = 30.0;
-constexpr double MENU_HEADER_H = 30.0;
+constexpr double MENU_ITEM_H        = 30.0;
+constexpr double MENU_ITEM_H_FINGER = 44.0;
+constexpr double MENU_HEADER_H      = 30.0;
 constexpr double MENU_SEP_H    = 9.0;
 constexpr double MENU_PAD      = 6.0;
 
@@ -145,7 +173,7 @@ class COverviewPassElement : public IPassElement {
         return true;
     }
     virtual bool requiresFullDamage(Render::CRenderContext&) override {
-        return true;
+        return m_overview->needsFullFrame();
     }
     virtual const char* passName() override {
         return "COverviewPassElement";
@@ -610,7 +638,9 @@ void COverview::placeWindow(const PHLWINDOW& window, const CBox& box) {
 void COverview::cleanupOverlay() {
     m_progress.reset();
     m_overlay = false;
-    m_textCache.clear();
+    std::erase_if(m_textCache, [](const auto& e) { return !e.second.used; });
+    for (auto& [k, e] : m_textCache)
+        e.used = false;
     m_closeIconTex.reset();
     m_closeIconPx = 0;
     m_renderListener.reset();
@@ -1023,6 +1053,10 @@ void COverview::open() {
         m_closeEntries.clear();
     }
 
+    watchFingers();
+    m_byFinger = byFinger();
+    m_swipe    = false;
+
     collectFloating();
     const bool TILED = std::ranges::any_of(m_layout->m_scrollingData->columns, [](const auto& c) { return !c->windowDatas.empty(); });
     collectGuests();
@@ -1230,10 +1264,45 @@ void COverview::open() {
             return;
         info.cancelled = true;
 
+        if (const bool FINGER = byFinger(); FINGER != m_byFinger) {
+            m_byFinger = FINGER;
+            damage();
+        }
+
         if (m_menuOpen) {
             const int IDX = menuItemAt(pos);
             if (IDX != m_menuHover) {
                 m_menuHover = IDX;
+                damage();
+            }
+            return;
+        }
+
+        // By finger, up: the window goes with it, and away. (Tiled ones are moved about by dragging,
+        // so there it takes a flick: see the button's release.)
+        if (m_pressed && !m_dragMoved && !m_swipe && m_byFinger && !m_ignoreRelease && m_pressPos.y - pos.y > OV_DRAG_THRESHOLD && m_pressPos.y - pos.y > 1.5 * std::abs(pos.x - m_pressPos.x)) {
+            if (const auto DATA = m_dragging.lock(); DATA && (isFloating(DATA) || isGuest(DATA)) && windowOf(DATA)) {
+                m_swipe = true;
+                m_anims.erase(windowOf(DATA).get());
+                select(DATA);
+            }
+        }
+        if (m_pressed && m_byFinger) {
+            const double MS = std::max(1.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - m_swipeAt).count());
+            if (MS >= 4.0) {
+                m_swipeSpeed = MS > 80.0 ? 0.0 : 0.5 * m_swipeSpeed + 0.5 * (m_swipeY - pos.y) / MS;
+                m_swipeY     = pos.y;
+                m_swipeAt    = std::chrono::steady_clock::now();
+            }
+        }
+        if (m_swipe) {
+            const auto DATA   = m_dragging.lock();
+            const auto SLOT   = DATA ? slotFor(DATA) : nullptr;
+            const auto WINDOW = windowOf(DATA);
+            if (SLOT && WINDOW) {
+                CBox box = realWindowBox(WINDOW);
+                box.y    = std::min(pos.y, m_pressPos.y) - m_grabOffset.y;
+                placeWindow(WINDOW, box.round());
                 damage();
             }
             return;
@@ -1318,10 +1387,27 @@ void COverview::open() {
                 m_ignoreRelease = true;
                 return;
             }
+            // By finger every thumbnail shows one
+            if (m_byFinger && overlayAlpha() >= 1.F) {
+                for (const auto& S : m_slots) {
+                    const auto D = S.data.lock();
+                    const auto W = windowOf(D);
+                    if (!W || W->isHidden() || !closeButtonBox(realWindowBox(W)).expand(9).containsPoint(POS))
+                        continue;
+                    select(D);
+                    closeSelected();
+                    m_ignoreRelease = true;
+                    return;
+                }
+            }
             const auto SLOT     = slotAt(POS);
             const auto SLOT_WIN = SLOT ? windowOf(SLOT->data.lock()) : nullptr;
             m_pressed           = true;
             m_dragMoved         = false;
+            m_swipe             = false;
+            m_swipeSpeed        = 0.0;
+            m_swipeY            = POS.y;
+            m_swipeAt           = std::chrono::steady_clock::now();
             m_ignoreRelease     = false;
             m_pressPos          = POS;
             m_dragging          = SLOT ? SLOT->data : WP<SScrollingWindowData>{};
@@ -1334,8 +1420,21 @@ void COverview::open() {
         m_pressed              = false;
         m_ignoreRelease        = false;
 
+        if (m_swipe) {
+            swipeEnd(POS);
+            return;
+        }
+
         if (m_dragMoved) {
             g_pHyprRenderer->setCursorFromName("left_ptr", true);
+            // Flicked up by finger: closed, like the floating ones
+            const bool FLICK = m_byFinger && m_swipeSpeed > OV_SWIPE_FLICK && m_pressPos.y - POS.y > OV_PRESS_SLOP && m_pressPos.y - POS.y > 1.5 * std::abs(POS.x - m_pressPos.x) &&
+                std::chrono::steady_clock::now() - m_swipeAt < std::chrono::milliseconds(80);
+            if (FLICK) {
+                m_dragMoved = false;
+                swipeEnd(POS);
+                return;
+            }
             drop(POS);
             return;
         }
@@ -1501,8 +1600,38 @@ COverview* COverview::pulled() {
 }
 
 void COverview::pullBegin() {
-    if (m_active || m_pulling)
+    if (m_pulling)
         return;
+    // Open: the fingers take it back in, from its end of the way
+    if (m_active) {
+        if (m_dragMoved || m_swipe || !m_progress)
+            return;
+        if (m_menuOpen)
+            closeMenu();
+        double     travel = 0.0;
+        const auto MON    = monitor();
+        for (const auto& SLOT : m_slots) {
+            const auto DATA = SLOT.data.lock();
+            const auto W    = windowOf(DATA);
+            const auto IT   = W ? m_anims.find(W.get()) : m_anims.end();
+            if (IT == m_anims.end())
+                continue;
+            IT->second.to = realWindowBox(W);
+            // (hidden ones and those of other workspaces only fade)
+            IT->second.from = W->isHidden() || isGuest(DATA) ? IT->second.to : realGoalBox(W);
+            if (!W->isHidden() && !isGuest(DATA))
+                travel = std::max(travel, (IT->second.from.y + IT->second.from.h) - (IT->second.to.y + IT->second.to.h));
+        }
+        m_pullTravel = std::clamp(travel, OV_PULL_MIN, std::max(OV_PULL_MIN, (MON ? MON->m_size.y : 1000.0) * 0.45));
+        m_pull       = 1.0;
+        m_pullPx     = m_pullTravel;
+        m_fadeFrom   = 0.F;
+        m_pullBack   = true;
+        m_pulling    = true;
+        g_pulled     = this;
+        return;
+    }
+    m_pullBack = false;
     m_pull    = 0.0;
     m_pullPx  = 0.0;
     // (taken before m_pulling changes what overlayAlpha() means: still fading out, it goes on from there)
@@ -1552,11 +1681,23 @@ void COverview::pullToShare(double share) {
     pullTo(share * m_pullTravel);
 }
 
+void COverview::pullAlong(double share) {
+    pullToShare(m_pullBack ? 1.0 - std::max(0.0, share) : share);
+}
+
+void COverview::pullBack(double px) {
+    pullTo(m_pullTravel - px);
+}
+
+void COverview::pullEndAlong(double shareVelocity) {
+    pullEnd((m_pullBack ? -1.0 : 1.0) * shareVelocity * m_pullTravel);
+}
+
 void COverview::pullEnd(double velocity) {
     if (!m_pulling)
         return;
     const double AIM = m_pullPx + velocity * OV_PULL_GLIDE_MS;
-    if (!m_active || velocity < -OV_PULL_FLICK || AIM < m_pullTravel * 0.4) {
+    if (!m_active || velocity < -OV_PULL_FLICK || AIM < m_pullTravel * (m_pullBack ? 0.7 : 0.4)) {
         close(nullptr);
         return;
     }
@@ -1586,7 +1727,7 @@ void COverview::confirm() {
 // button wasn't there to be aimed at. A little larger than it looks, for a finger.
 bool COverview::onCloseButton(const CBox& thumb, const Vector2D& pos) const {
     const CBox BTN = closeButtonBox(thumb);
-    return !BTN.empty() && msSince(m_highlightStart) >= OV_HIGHLIGHT_MS && BTN.copy().expand(6).containsPoint(pos);
+    return !BTN.empty() && msSince(m_highlightStart) >= OV_HIGHLIGHT_MS && BTN.copy().expand(9).containsPoint(pos);
 }
 
 CBox COverview::closeButtonBox(const CBox& thumb) const {
@@ -1595,6 +1736,42 @@ CBox COverview::closeButtonBox(const CBox& thumb) const {
     if (thumb.w < OV_CLOSE_SIZE * 3 || thumb.h < OV_CLOSE_SIZE * 3)
         return {};
     return CBox{thumb.x + thumb.w - OV_CLOSE_SIZE - 8, thumb.y + 8, OV_CLOSE_SIZE, OV_CLOSE_SIZE};
+}
+
+// Let go of a thumbnail swiped up: its window closes, or it glides back
+void COverview::swipeEnd(const Vector2D& pos) {
+    const auto DATA = m_dragging.lock();
+    const auto SLOT = DATA ? slotFor(DATA) : nullptr;
+    m_swipe         = false;
+    m_dragging.reset();
+    const bool FRESH = std::chrono::steady_clock::now() - m_swipeAt < std::chrono::milliseconds(80);
+    if (!SLOT || !windowOf(DATA) || (m_pressPos.y - pos.y < SLOT->box.h * OV_SWIPE_SHARE && !(FRESH && m_swipeSpeed > OV_SWIPE_FLICK))) {
+        apply();
+        return;
+    }
+    select(DATA);
+    closeSelected();
+    // Still there after a moment: it asks first ("save?"), so back into its place
+    if (!m_swipeBack) {
+        m_swipeBack = makeShared<CEventLoopTimer>(
+            std::nullopt,
+            [this](SP<CEventLoopTimer>, void*) {
+                if (m_active && !m_swipe && !m_dragMoved)
+                    apply();
+            },
+            nullptr);
+        g_pEventLoopManager->addTimer(m_swipeBack);
+    }
+    m_swipeBack->updateTimeout(std::chrono::milliseconds(450));
+}
+
+bool COverview::moving() const {
+    return m_closing || m_pulling || m_settling || m_swipe || m_dragMoved || (m_progress && m_progress->isBeingAnimated()) || overlayAlpha() < 1.F ||
+        msSince(m_highlightStart) < OV_HIGHLIGHT_MS + 50;
+}
+
+bool COverview::needsFullFrame() const {
+    return !m_active || moving();
 }
 
 // Close the selected window and stay open, the selection moving on to the
@@ -1936,6 +2113,8 @@ void COverview::drop(const Vector2D& pos) {
                 after = std::max(after, (int)into->idx(D->target.lock()));
         }
         into->add(DATA, after);
+        if (into->collapsed) // (a 30 px strip: nothing to be seen of it there)
+            into->setCollapsed(false);
     } else {
         const auto NEIGHBOUR = besideBefore ? besideBefore : besideAfter;
         const auto IDX       = LAYOUT->idx(NEIGHBOUR);
@@ -1957,7 +2136,7 @@ void COverview::setMenuItems(std::vector<SMenuItem>&& items) {
     // Lay the menu out at its anchor (m_menuBox.pos()), kept on the monitor.
     double h = 2 * MENU_PAD;
     for (const auto& IT : m_menuItems)
-        h += IT.separator ? MENU_SEP_H : IT.header ? MENU_HEADER_H : MENU_ITEM_H;
+        h += IT.separator ? MENU_SEP_H : IT.header ? MENU_HEADER_H : m_menuRow;
 
     m_menuBox.w = MENU_WIDTH;
     m_menuBox.h = h;
@@ -1969,7 +2148,7 @@ void COverview::setMenuItems(std::vector<SMenuItem>&& items) {
 
     double y = m_menuBox.y + MENU_PAD;
     for (const auto& IT : m_menuItems) {
-        const double H = IT.separator ? MENU_SEP_H : IT.header ? MENU_HEADER_H : MENU_ITEM_H;
+        const double H = IT.separator ? MENU_SEP_H : IT.header ? MENU_HEADER_H : m_menuRow;
         m_menuItemBoxes.push_back(CBox{m_menuBox.x + MENU_PAD, y, MENU_WIDTH - 2 * MENU_PAD, H});
         y += H;
     }
@@ -1979,9 +2158,9 @@ void COverview::setMenuItems(std::vector<SMenuItem>&& items) {
 }
 
 void COverview::openMenu(const SP<SScrollingWindowData>& data, const Vector2D& pos) {
-    // The menu's items are column operations; floating windows have none.
-    if (!data || isFloating(data) || isGuest(data))
+    if (!data || !windowOf(data))
         return;
+    m_menuRow = byFinger() ? MENU_ITEM_H_FINGER : MENU_ITEM_H;
     select(data);
     m_menuOpen   = true;
     m_menuTarget = data;
@@ -2039,13 +2218,15 @@ std::vector<COverview::SMenuItem> COverview::rootMenu(const SP<SScrollingWindowD
     std::vector<SMenuItem> items;
     const auto             WINDOW = windowOf(data);
     const auto             COL    = data ? data->column.lock() : nullptr;
-    if (!WINDOW || !COL)
+    // (floating windows, and those of other workspaces, have no column)
+    const bool FREE = isFloating(data) || isGuest(data);
+    if (!WINDOW || (!COL && !FREE))
         return items;
 
     auto&      LAYOUT  = m_layout->m_scrollingData;
     const WP<SScrollingWindowData> WDATA = data;
     const WP<SColumnData>          WCOL  = COL;
-    const bool STACKED = COL->windowDatas.size() > 1;
+    const bool STACKED = !FREE && COL->windowDatas.size() > 1;
 
     const auto pct = [](float f) { return std::format("{}%", (int)std::round(f * 100)); };
 
@@ -2060,7 +2241,8 @@ std::vector<COverview::SMenuItem> COverview::rootMenu(const SP<SScrollingWindowD
                          if (W)
                              (void)Config::Actions::fullscreenWindow(Fullscreen::FSMODE_FULLSCREEN, false, W);
                      }});
-    items.push_back({.label = "Float", .action = [this, WDATA] {
+    if (!FREE)
+        items.push_back({.label = "Float", .action = [this, WDATA] {
                          const auto D = WDATA.lock();
                          const auto W = windowOf(D);
                          close(D);
@@ -2092,6 +2274,8 @@ std::vector<COverview::SMenuItem> COverview::rootMenu(const SP<SScrollingWindowD
                          if (const auto W = windowOf(WDATA.lock()))
                              (void)Config::Actions::closeWindow(W);
                      }});
+    if (FREE)
+        return items;
 
     items.push_back({.separator = true});
 
@@ -2210,12 +2394,15 @@ SP<Render::ITexture> COverview::text(const std::string& str, int maxWidthPx) {
 
     const auto KEY = str + "\n" + std::to_string(maxWidthPx);
     if (const auto IT = m_textCache.find(KEY); IT != m_textCache.end())
-        return IT->second;
+    {
+        IT->second.used = true;
+        return IT->second.tex;
+    }
 
     const auto MON    = monitor();
     const int  SIZE   = (int)std::round(11 * (MON ? MON->m_scale : 1.F));
     auto       tex    = g_pHyprRenderer->renderText(str, CHyprColor{1, 1, 1, 1}, SIZE, false, "", maxWidthPx, 500);
-    m_textCache[KEY] = tex;
+    m_textCache[KEY] = {.tex = tex};
     return tex;
 }
 
@@ -2314,6 +2501,7 @@ void COverview::draw(Render::CRenderContext& ctx, eRenderStage stage) {
     const auto  DRAGGED    = m_dragMoved ? m_dragging.lock() : nullptr;
     const auto  DRAG_WIN   = windowOf(DRAGGED);
     const CBox  DRAG_BOX   = DRAG_WIN ? realWindowBox(DRAG_WIN) : CBox{};
+    bool        prepared   = false;
 
     for (const auto& SLOT : m_slots) {
         const auto DATA   = SLOT.data.lock();
@@ -2353,10 +2541,13 @@ void COverview::draw(Render::CRenderContext& ctx, eRenderStage stage) {
             g_pHyprOpenGL->renderBorder(ctx, LOCAL.copy().expand(BORDER), Config::CGradientValueData{accentColor(ALPHA)},
                                         {.round = HL_ROUND, .borderSize = BORDER, .a = ALPHA});
 
-            // Close button, once the highlight has arrived (red on hover).
-            if (const CBox BTN = closeButtonBox(global); PILL_ALPHA > 0.001F && !BTN.empty() && MS >= OV_HIGHLIGHT_MS && !m_menuOpen && !DRAG_WIN) {
+        }
+
+        if (m_active && (DATA == SELECTED || (m_byFinger && !WINDOW->isHidden()))) {
+            // Close button, once the highlight has arrived (red on hover); on all of them by finger.
+            if (const CBox BTN = closeButtonBox(global); PILL_ALPHA > 0.001F && !BTN.empty() && (m_byFinger || msSince(m_highlightStart) >= OV_HIGHLIGHT_MS) && !m_menuOpen && !DRAG_WIN) {
                 const CBox B  = BTN.copy().translate(-MON->m_position).scale(SCALE).round();
-                const auto BG = m_closeHover ? CHyprColor{0.86F, 0.24F, 0.24F, 0.95F * PILL_ALPHA} : CHyprColor{0.08F, 0.08F, 0.10F, 0.72F * PILL_ALPHA};
+                const auto BG = m_closeHover && DATA == SELECTED ? CHyprColor{0.86F, 0.24F, 0.24F, 0.95F * PILL_ALPHA} : CHyprColor{0.08F, 0.08F, 0.10F, 0.72F * PILL_ALPHA};
                 g_pHyprOpenGL->renderRect(ctx, B, BG, {.round = (int)(B.w / 2)});
                 const int PX = (int)std::round(15 * SCALE);
                 if (!m_closeIconTex || m_closeIconPx != PX) {
@@ -2371,8 +2562,22 @@ void COverview::draw(Render::CRenderContext& ctx, eRenderStage stage) {
             }
         }
 
-        if (!g_config.overview_titles->value() || PILL_ALPHA <= 0.001F)
+        if (!g_config.overview_titles->value())
             continue;
+        // Not shown yet: get the titles ready meanwhile, one per frame, instead of all in the frame
+        // that shows them first
+        if (PILL_ALPHA <= 0.001F) {
+            if (!prepared && m_active) {
+                const auto   LABEL = labelFor(DATA);
+                const int    W     = (int)std::round((SLOT.box.w - 32) * SCALE);
+                const auto   HAVE  = m_textCache.find(LABEL + "\n" + std::to_string(W));
+                if (HAVE == m_textCache.end())
+                    prepared = (bool)text(LABEL, W);
+                else
+                    HAVE->second.used = true;
+            }
+            continue;
+        }
 
         // The dragged window is drawn above the others; their labels would
         // otherwise show through it.
