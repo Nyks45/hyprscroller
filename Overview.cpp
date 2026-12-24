@@ -50,6 +50,7 @@
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <xkbcommon/xkbcommon.h>
 #include <hyprland/src/desktop/view/LayerSurface.hpp>
+#include <hyprland/src/desktop/view/window/WindowFullscreenPolicy.hpp>
 #include <hyprland/protocols/wlr-layer-shell-unstable-v1.hpp>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
@@ -298,6 +299,31 @@ static void markInOverview(const PHLWINDOW& w, bool on);
 // with that one, not by itself.
 static bool hiddenWithOwner(const PHLWINDOW& w) {
     return w->isHidden() && !w->m_ruleApplicator->m_tagKeeper.isTagged("minimized", true) && w->backend().parent();
+}
+
+// Alt+Tab back to a fullscreen window: whatever was brought up over it goes behind again (Hyprland leaves
+// it on top). Pinned windows stay, and so do the fullscreen window's own dialogs.
+static void coverWithFullscreen(const PHLWINDOW& fsw) {
+    if (!fsw || !fsw->mapped() || Fullscreen::controller()->getFullscreenModes(fsw).internal == Fullscreen::FSMODE_NONE)
+        return;
+    const auto OWNED = [&](PHLWINDOW w) {
+        for (int i = 0; w && i < 8; ++i) {
+            if (w == fsw)
+                return true;
+            w = w->backend().parent();
+        }
+        return false;
+    };
+    for (const auto& w : Desktop::windowState()->windows()) {
+        if (!w || !w->mapped() || w->m_workspace != fsw->m_workspace || !w->isFloating() || (w->m_state & Desktop::View::WINDOW_STATE_PINNED) || !w->fullscreenPolicy().allowedOverFullscreen() ||
+            (w->backend().isX11() && w->backend().traits().overrideRedirect) || OWNED(w))
+            continue;
+        w->fullscreenPolicy().setAllowedOverFullscreen(false);
+        w->updateFullscreenInputState();
+        if (const auto& A = w->presentation().alpha(Desktop::View::WINDOW_ALPHA_FULLSCREEN))
+            *A = w->isBlockedByFullscreen() ? 0.F : 1.F;
+        g_pHyprRenderer->damageWindow(w);
+    }
 }
 
 // On a workspace of its own that isn't on any screen now (not a drawer: those have their own keys).
@@ -1014,6 +1040,7 @@ void COverview::quickSwitch(int steps) {
             Desktop::focusState()->fullWindowFocus(W, Desktop::FOCUS_REASON_OTHER);
         m_layout->focusTargetUpdate(T);
     }
+    coverWithFullscreen(W);
 }
 
 void COverview::toggle() {
@@ -1878,8 +1905,9 @@ void COverview::close(SP<SScrollingWindowData> pick) {
     }
 
     // Only exit fullscreen if a *different* window was picked; closing back
-    // to the fullscreen window (or cancelling) keeps it fullscreen untouched.
-    if (const auto FSW = m_fullscreenWindow.lock(); FSW && FSW->mapped() && PICK_WIN && PICK_WIN != FSW) {
+    // to the fullscreen window (or cancelling) keeps it fullscreen untouched. So does picking a
+    // floating one: it comes up over the fullscreen window, as with a quick Alt+Tab.
+    if (const auto FSW = m_fullscreenWindow.lock(); FSW && FSW->mapped() && PICK_WIN && PICK_WIN != FSW && !PICK_WIN->isFloating()) {
         Fullscreen::controller()->setFullscreenMode(FSW, Fullscreen::FSMODE_NONE, Fullscreen::FSMODE_NONE);
         // A floating window that opened fullscreen (e.g. Remmina) has no
         // useful un-fullscreen size of its own: center at 80% of work area.
@@ -1904,6 +1932,8 @@ void COverview::close(SP<SScrollingWindowData> pick) {
         }
     } else if (pick && target)
         m_layout->focusTargetUpdate(target);
+    if (PICK_WIN)
+        coverWithFullscreen(PICK_WIN);
 
     // Finalize real layout goal boxes & warp Hyprland's built-in animations so
     // only m_progress drives the smooth close zoom without configure storms on
